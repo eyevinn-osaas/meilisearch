@@ -21,7 +21,7 @@ RUN     set -eux; \
 FROM    alpine:3.22
 LABEL   org.opencontainers.image.source="https://github.com/meilisearch/meilisearch"
 
-ENV     MEILI_HTTP_ADDR 0.0.0.0:7700
+ENV     MEILI_HTTP_ADDR 0.0.0.0:8080
 ENV     MEILI_SERVER_PROVIDER docker
 
 RUN     apk add -q --no-cache libgcc tini curl
@@ -40,7 +40,7 @@ RUN     ln -s /bin/meilisearch /meilisearch
 WORKDIR /meili_data
 
 
-EXPOSE  7700/tcp
+EXPOSE  8080/tcp
 
 ENTRYPOINT ["tini", "--"]
 CMD     /bin/meilisearch
