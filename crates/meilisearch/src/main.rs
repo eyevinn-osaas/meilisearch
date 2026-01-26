@@ -150,7 +150,7 @@ async fn run_http(
     logs: (LogRouteHandle, LogStderrHandle),
     analytics: Arc<Analytics>,
 ) -> anyhow::Result<()> {
-    let enable_dashboard = &opt.env == "development";
+    let enable_dashboard = true;
     let opt_clone = opt.clone();
     let index_scheduler = Data::from(index_scheduler);
     let auth = Data::from(auth_controller);
