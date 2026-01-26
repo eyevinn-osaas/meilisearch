@@ -1,4 +1,4 @@
-FROM    getmeili/meilisearch:v1.13.0
+FROM    getmeili/meilisearch:v1.34.0
 
 COPY    osc-entrypoint.sh /bin/osc-entrypoint.sh
 RUN     chmod +x /bin/osc-entrypoint.sh
