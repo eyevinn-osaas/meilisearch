@@ -1,3 +1,4 @@
+mod deletion;
 mod errors;
 mod webhook;
 
@@ -457,7 +458,7 @@ async fn test_summarized_delete_documents_by_filter() {
         "originalFilter": "\"doggo = bernese\""
       },
       "error": {
-        "message": "Index `[uuid]`: Attribute `doggo` is not filterable. This index does not have configured filterable attributes.\n1:6 doggo = bernese",
+        "message": "Index `[uuid]`: Attribute `doggo` is not filterable. This index does not have configured filterable attributes.\n1-5 `doggo = bernese`",
         "code": "invalid_document_filter",
         "type": "invalid_request",
         "link": "https://docs.meilisearch.com/errors#invalid_document_filter"
@@ -1058,6 +1059,105 @@ async fn test_summarized_dump_creation() {
         "dumpUid": "[dump_uid]"
       },
       "error": null,
+      "duration": "[duration]",
+      "enqueuedAt": "[date]",
+      "startedAt": "[date]",
+      "finishedAt": "[date]"
+    }
+    "###);
+}
+
+#[actix_rt::test]
+async fn export_foreign_filter() {
+    let server = Server::new().await;
+    let index = server.unique_index();
+    let (task, _) = index.create(None).await;
+    server.wait_task(task.uid()).await.succeeded();
+
+    let mut indexes = serde_json::Map::new();
+    indexes.insert(
+        index.uid.to_string(),
+        serde_json::json!({ "filter": "_foreign(author, id = a1)" }),
+    );
+    let (task, code) = server
+        .service
+        .post("/export", json!({ "url": "http://localhost:6666", "indexes": indexes }))
+        .await;
+    snapshot!(code, @"200 OK");
+
+    let response = server.wait_task(task.uid()).await.failed();
+    snapshot!(json_string!(response, {
+      ".uid" => "[uid]",
+      ".batchUid" => "[batch_uid]",
+      ".duration" => "[duration]",
+      ".enqueuedAt" => "[date]",
+      ".startedAt" => "[date]",
+      ".finishedAt" => "[date]",
+      ".details.indexes" => "[index_details]"
+    }), @r###"
+    {
+      "uid": "[uid]",
+      "batchUid": "[batch_uid]",
+      "indexUid": null,
+      "status": "failed",
+      "type": "export",
+      "canceledBy": null,
+      "details": {
+        "url": "http://localhost:6666",
+        "indexes": "[index_details]"
+      },
+      "error": {
+        "message": "using a foreign filter requires enabling the `foreign_keys` experimental feature. See https://github.com/orgs/meilisearch/discussions/873\n10-15 `_foreign(author, id = a1)`",
+        "code": "feature_not_enabled",
+        "type": "invalid_request",
+        "link": "https://docs.meilisearch.com/errors#feature_not_enabled"
+      },
+      "duration": "[duration]",
+      "enqueuedAt": "[date]",
+      "startedAt": "[date]",
+      "finishedAt": "[date]"
+    }
+    "###);
+
+    server.set_features(json!({ "foreignKeys": true })).await;
+    let mut indexes = serde_json::Map::new();
+    indexes.insert(
+        index.uid.to_string(),
+        serde_json::json!({ "filter": "_foreign(author, id = a1)" }),
+    );
+    let (task, code) = server
+        .service
+        .post("/export", json!({ "url": "http://localhost:6666", "indexes": indexes }))
+        .await;
+    snapshot!(code, @"200 OK");
+
+    let response = server.wait_task(task.uid()).await.failed();
+    snapshot!(json_string!(response, {
+      ".uid" => "[uid]",
+      ".batchUid" => "[batch_uid]",
+      ".duration" => "[duration]",
+      ".enqueuedAt" => "[date]",
+      ".startedAt" => "[date]",
+      ".finishedAt" => "[date]",
+      ".details.indexes" => "[index_details]"
+    }), @r###"
+    {
+      "uid": "[uid]",
+      "batchUid": "[batch_uid]",
+      "indexUid": null,
+      "status": "failed",
+      "type": "export",
+      "canceledBy": null,
+      "details": {
+        "url": "http://localhost:6666",
+        "indexes": "[index_details]"
+      },
+      "error": {
+        "message": "Index `[uuid]`: Filter condition `_foreign` is not supported for this endpoint.\n10-15 `_foreign(author, id = a1)`",
+        "code": "invalid_document_filter",
+        "type": "invalid_request",
+        "link": "https://docs.meilisearch.com/errors#invalid_document_filter"
+      },
       "duration": "[duration]",
       "enqueuedAt": "[date]",
       "startedAt": "[date]",

@@ -1,7 +1,7 @@
 use std::any::TypeId;
 use std::borrow::Cow;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -11,21 +11,69 @@ use itertools::Itertools;
 use serde::Serialize;
 use utoipa::ToSchema;
 
+use crate::vector::embedder::EMBEDDER_ERROR_RATE_THRESHOLD;
+use crate::vector::error::{EmbedError, EmbedErrorKind};
+
 pub trait Step: 'static + Send + Sync {
     fn name(&self) -> Cow<'static, str>;
     fn current(&self) -> u32;
     fn total(&self) -> u32;
+    fn verbosity_mode(&self) -> ProgressVerbosityMode {
+        ProgressVerbosityMode::Info
+    }
 }
 
-#[derive(Clone, Default)]
+/// The mode of a step.
+/// The order is important, the higher the mode, the more verbose the step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, PartialOrd, Ord)]
+pub enum ProgressVerbosityMode {
+    Quiet = 0,
+    #[default]
+    Info = 1,
+    Trace = 2,
+}
+
+#[derive(Clone)]
 pub struct Progress {
     steps: Arc<RwLock<InnerProgress>>,
+    verbosity_mode: ProgressVerbosityMode,
 }
 
-#[derive(Default)]
 pub struct EmbedderStats {
     pub errors: Arc<RwLock<(Option<String>, u32)>>,
     pub total_count: AtomicUsize,
+    pub rate_limit_count: AtomicUsize,
+    pub give_up: AtomicBool,
+}
+
+impl Default for EmbedderStats {
+    fn default() -> Self {
+        Self {
+            errors: Arc::new(RwLock::new((None, 0))),
+            total_count: AtomicUsize::new(0),
+            rate_limit_count: AtomicUsize::new(0),
+            give_up: AtomicBool::new(false),
+        }
+    }
+}
+
+impl EmbedderStats {
+    pub fn register_error(&self, error: &EmbedError) {
+        let mut errors = self.errors.write().unwrap_or_else(|p| p.into_inner());
+        errors.0 = Some(error.to_string());
+        errors.1 += 1;
+
+        if let EmbedErrorKind::RestTooManyRequests(_) = error.kind {
+            self.rate_limit_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn error_rate_threshold_reached(&self) -> bool {
+        let total_count = self.total_count.load(Ordering::Relaxed);
+        let rate_limit_count = self.rate_limit_count.load(Ordering::Relaxed);
+
+        error_rate_threshold_reached(rate_limit_count as f32, total_count as f32)
+    }
 }
 
 impl std::fmt::Debug for EmbedderStats {
@@ -41,6 +89,26 @@ impl std::fmt::Debug for EmbedderStats {
     }
 }
 
+/// Check if the error rate threshold is reached.
+///
+/// The error rate threshold is modulated using a confidence interval.
+/// For example, with an error rate threshold of 0.05, the error per request will be:
+/// | Number of requests made | Acceptable error rate       |
+/// |-------------------------|-----------------------------|
+/// | 1                       | 1.00                        |
+/// | 5                       | 0.50                        |
+/// | 10                      | 0.35                        |
+/// | 100                     | 0.15                        |
+/// | 1000                    | 0.08                        |
+/// | 10000                   | 0.06                        |
+///
+fn error_rate_threshold_reached(error_count: f32, total_count: f32) -> bool {
+    let error_rate = error_count / total_count;
+    let confidence_interval = 1.0 / total_count.sqrt();
+
+    error_rate >= *EMBEDDER_ERROR_RATE_THRESHOLD + confidence_interval
+}
+
 #[derive(Default)]
 struct InnerProgress {
     /// The hierarchy of steps.
@@ -50,9 +118,29 @@ struct InnerProgress {
 }
 
 impl Progress {
+    pub fn new(verbosity_mode: ProgressVerbosityMode) -> Self {
+        Self { steps: Arc::new(RwLock::new(InnerProgress::default())), verbosity_mode }
+    }
+
+    /// Create a new progress with quiet verbosity mode.
+    /// This will not register any steps.
+    pub fn quiet() -> Self {
+        Self::new(ProgressVerbosityMode::Quiet)
+    }
+
+    /// Recreate the progress with the same verbosity mode.
+    pub fn recreate(&self) -> Self {
+        Self::new(self.verbosity_mode)
+    }
+
     /// Update the progress and return `Updated` if the step was started, `NotUpdated` if it was already started.
     /// Return `Failed` if the RWLock failed to lock.
     pub fn update_progress<P: Step>(&self, sub_progress: P) -> UpdateStepStatus {
+        // If the step is more verbose than the progress mode, we skip it.
+        if sub_progress.verbosity_mode() > self.verbosity_mode {
+            return UpdateStepStatus::Skipped;
+        }
+
         let mut inner = match self.steps.write() {
             Ok(inner) => inner,
             Err(error) => {
@@ -120,6 +208,7 @@ impl Progress {
                 );
                 ScopedProgressStep { progress: self, step: None }
             }
+            UpdateStepStatus::Skipped => ScopedProgressStep { progress: self, step: None },
         }
     }
 
@@ -247,7 +336,7 @@ pub use enum_iterator as _private_enum_iterator;
 
 #[macro_export]
 macro_rules! make_enum_progress {
-    ($visibility:vis enum $name:ident { $($variant:ident,)+ }) => {
+    ($visibility:vis enum $name:ident { $($variant:ident: $mode:ident,)+ }) => {
         #[repr(u8)]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, $crate::progress::_private_enum_iterator::Sequence)]
         #[allow(clippy::enum_variant_names)]
@@ -256,6 +345,14 @@ macro_rules! make_enum_progress {
         }
 
         impl $crate::progress::Step for $name {
+            fn verbosity_mode(&self) -> $crate::progress::ProgressVerbosityMode {
+                match self {
+                    $(
+                        $name::$variant => $crate::progress::ProgressVerbosityMode::$mode,
+                    )+
+                }
+            }
+
             fn name(&self) -> std::borrow::Cow<'static, str> {
                 use $crate::progress::_private_convert_case::Casing;
 
@@ -276,6 +373,9 @@ macro_rules! make_enum_progress {
             }
         }
     };
+    ($visibility:vis enum $name:ident { $($variant:ident,)+ }) => {
+        $crate::make_enum_progress!($visibility enum $name { $($variant: Info,)+ });
+    };
 }
 
 #[macro_export]
@@ -293,17 +393,8 @@ macro_rules! make_atomic_progress {
 }
 
 make_atomic_progress!(Document alias AtomicDocumentStep => "document");
+make_atomic_progress!(Database alias AtomicDatabaseStep => "database");
 make_atomic_progress!(Payload alias AtomicPayloadStep => "payload");
-
-make_enum_progress! {
-    pub enum MergingWordCache {
-        WordDocids,
-        WordFieldIdDocids,
-        ExactWordDocids,
-        WordPositionDocids,
-        FieldIdWordCountDocids,
-    }
-}
 
 /// Real-time progress information for a batch or task that is currently
 /// being processed. Use this to display progress bars or status updates to
@@ -468,4 +559,6 @@ pub enum UpdateStepStatus {
     Updated,
     /// The step did not change.
     NotUpdated,
+    /// The step as been skipped.
+    Skipped,
 }

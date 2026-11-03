@@ -7,10 +7,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use http_client::policy::IpPolicy;
 use meili_snap::snapshot;
 
 use crate::index::tests::TempIndex;
 use crate::score_details::{ScoreDetails, ScoringStrategy};
+use crate::search::facet::IndexFilter;
 use crate::update::Setting;
 use crate::vector::settings::EmbeddingSettings;
 use crate::vector::{Embedder, EmbedderOptions};
@@ -60,8 +62,9 @@ fn create_index() -> TempIndex {
 fn basic_degraded_search() {
     let index = create_index();
     let rtxn = index.read_txn().unwrap();
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
 
-    let mut search = index.search(&rtxn);
+    let mut search = index.search(&rtxn, &fields_ids_map);
     search.query("hello puppy kefir");
     search.limit(3);
     search.deadline(Deadline::from_budget(Duration::from_millis(0)));
@@ -74,13 +77,14 @@ fn basic_degraded_search() {
 fn degraded_search_cannot_skip_filter() {
     let index = create_index();
     let rtxn = index.read_txn().unwrap();
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
 
-    let mut search = index.search(&rtxn);
+    let mut search = index.search(&rtxn, &fields_ids_map);
     search.query("hello puppy kefir");
     search.limit(100);
     search.deadline(Deadline::from_budget(Duration::from_millis(0)));
     let filter_condition = Filter::from_str("id > 2").unwrap().unwrap();
-    search.filter(filter_condition);
+    search.filter(Some(IndexFilter::from(filter_condition)));
 
     let result = search.execute().unwrap();
     assert!(result.degraded);
@@ -95,8 +99,9 @@ fn degraded_search_cannot_skip_filter() {
 fn degraded_search_and_score_details() {
     let index = create_index();
     let rtxn = index.read_txn().unwrap();
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
 
-    let mut search = index.search(&rtxn);
+    let mut search = index.search(&rtxn, &fields_ids_map);
     search.query("hello puppy kefir");
     search.limit(4);
     search.scoring_strategy(ScoringStrategy::Detailed);
@@ -556,12 +561,12 @@ fn degraded_search_and_score_details_vector() {
                 }),
             );
             settings.set_embedder_settings(embedders);
-            settings.set_vector_store(crate::vector::VectorStoreBackend::Hannoy);
         })
         .unwrap();
 
     let rtxn = index.read_txn().unwrap();
-    let mut search = index.search(&rtxn);
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
+    let mut search = index.search(&rtxn, &fields_ids_map);
 
     let embedder = Arc::new(
         Embedder::new(
@@ -570,6 +575,8 @@ fn degraded_search_and_score_details_vector() {
                 distribution: None,
             }),
             0,
+            // NO DANGER: test code
+            IpPolicy::danger_always_allow(),
         )
         .unwrap(),
     );

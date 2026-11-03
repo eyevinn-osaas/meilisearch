@@ -1,10 +1,10 @@
 use std::time::Duration;
 
+use http_client::reqwest::Client;
 use meilisearch_types::error::{Code, ErrorCode, ResponseError};
 use meilisearch_types::milli::progress::Progress;
-use meilisearch_types::milli::{Deadline, SearchStep};
-use rand::Rng;
-use reqwest::Client;
+use meilisearch_types::milli::search::steps::RetrieveIndexDataStep;
+use meilisearch_types::milli::Deadline;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
@@ -16,7 +16,7 @@ const MAX_RETRIES: u32 = 10;
 #[derive(Debug, thiserror::Error)]
 enum PersonalizationError {
     #[error("Personalization service: HTTP request failed: {0}")]
-    Request(#[from] reqwest::Error),
+    Request(#[from] http_client::reqwest::Error),
     #[error("Personalization service: Failed to parse response: {0}")]
     Parse(String),
     #[error("Personalization service: Cohere API error: {0}")]
@@ -62,22 +62,22 @@ pub struct CohereService {
 }
 
 impl CohereService {
-    pub fn new(api_key: String) -> Self {
+    pub fn new(api_key: String, ip_policy: http_client::policy::IpPolicy) -> Self {
         info!("Personalization service initialized with Cohere API");
         let client = Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
+            .prepare(|inner| inner.timeout(Duration::from_secs(30)))
+            .build_with_policies(ip_policy, Default::default())
             .expect("Failed to create HTTP client");
         Self { client, api_key }
     }
 
-    pub async fn rerank_search_results(
+    pub async fn rerank_search_results<H: RerankableSearchHit>(
         &self,
-        hits: Vec<SearchHit>,
+        hits: Vec<H>,
         personalize: &Personalize,
         query: Option<&str>,
-        deadline: Deadline,
-    ) -> Result<Vec<SearchHit>, ResponseError> {
+        deadline: &Deadline,
+    ) -> Result<Vec<H>, ResponseError> {
         if deadline.exceeded() {
             warn!("Could not rerank due to deadline");
             // If the deadline is exceeded, return the original search result instead of an error
@@ -98,7 +98,8 @@ impl CohereService {
             .iter()
             .map(|hit| {
                 // Convert the document to a string representation for reranking
-                serde_json::to_string(&hit.document).unwrap_or_else(|_| "{}".to_string())
+                serde_json::to_string(&hit.search_hit().document)
+                    .unwrap_or_else(|_| "{}".to_string())
             })
             .collect();
 
@@ -134,7 +135,7 @@ impl CohereService {
         &self,
         query: &str,
         documents: &[String],
-        deadline: Deadline,
+        deadline: &Deadline,
     ) -> Result<Vec<usize>, PersonalizationError> {
         let request_body = CohereRerankRequest {
             query: query.to_string(),
@@ -164,8 +165,8 @@ impl CohereService {
             };
 
             // randomly up to double the retry duration
-            let retry_duration = retry_duration
-                + rand::thread_rng().gen_range(std::time::Duration::ZERO..retry_duration);
+            let retry_duration =
+                retry_duration + rand::random_range(std::time::Duration::ZERO..retry_duration);
 
             warn!("Retrying after {}ms", retry_duration.as_millis());
             tokio::time::sleep(retry_duration).await;
@@ -183,23 +184,26 @@ impl CohereService {
     async fn send_rerank_request(
         &self,
         request_body: &CohereRerankRequest,
-    ) -> Result<reqwest::Response, reqwest::Error> {
+    ) -> Result<http_client::reqwest::Response, http_client::reqwest::Error> {
         self.client
             .post(COHERE_API_URL)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .json(request_body)
+            .prepare(|inner| {
+                inner
+                    .header("Authorization", format!("Bearer {}", self.api_key))
+                    .header("Content-Type", "application/json")
+                    .json(request_body)
+            })
             .send()
             .await
     }
 
     async fn handle_response(
         &self,
-        response_result: Result<reqwest::Response, reqwest::Error>,
+        response_result: Result<http_client::reqwest::Response, http_client::reqwest::Error>,
     ) -> Result<Vec<usize>, Retry> {
         let response = match response_result {
             Ok(r) => r,
-            Err(e) if e.is_timeout() => {
+            Err(http_client::reqwest::Error::Reqwest(e)) if e.is_timeout() => {
                 return Err(Retry::retry_later(PersonalizationError::Network(format!(
                     "Request timeout: {}",
                     e
@@ -326,12 +330,12 @@ pub enum PersonalizationService {
 }
 
 impl PersonalizationService {
-    pub fn cohere(api_key: String) -> Self {
+    pub fn cohere(api_key: String, ip_policy: http_client::policy::IpPolicy) -> Self {
         // If the API key is empty, consider the personalization service as disabled
         if api_key.trim().is_empty() {
             Self::disabled()
         } else {
-            Self::Cohere(CohereService::new(api_key))
+            Self::Cohere(CohereService::new(api_key, ip_policy))
         }
     }
 
@@ -340,17 +344,17 @@ impl PersonalizationService {
         Self::Disabled
     }
 
-    pub async fn rerank_search_results(
+    pub async fn rerank_search_results<H: RerankableSearchHit>(
         &self,
-        hits: Vec<SearchHit>,
+        hits: Vec<H>,
         personalize: &Personalize,
         query: Option<&str>,
-        deadline: Deadline,
+        deadline: &Deadline,
         progress: &Progress,
-    ) -> Result<Vec<SearchHit>, ResponseError> {
+    ) -> Result<Vec<H>, ResponseError> {
         match self {
             Self::Cohere(cohere_service) => {
-                let _step = progress.update_progress_scoped(SearchStep::Personalization);
+                let _step = progress.update_progress_scoped(RetrieveIndexDataStep::Personalization);
                 cohere_service.rerank_search_results(hits, personalize, query, deadline).await
             }
             Self::Disabled => Err(PersonalizationError::FeatureNotEnabled(
@@ -362,5 +366,21 @@ impl PersonalizationService {
             )
             .into()),
         }
+    }
+}
+
+pub trait RerankableSearchHit: Clone {
+    fn search_hit(&self) -> &SearchHit;
+}
+
+impl RerankableSearchHit for SearchHit {
+    fn search_hit(&self) -> &SearchHit {
+        self
+    }
+}
+
+impl RerankableSearchHit for (usize, SearchHit) {
+    fn search_hit(&self) -> &SearchHit {
+        &self.1
     }
 }

@@ -1,16 +1,16 @@
 pub mod segment_analytics;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use actix_web::HttpRequest;
 use index_scheduler::IndexScheduler;
 use meilisearch_auth::AuthController;
 use meilisearch_types::InstanceUid;
 use mopa::mopafy;
-use once_cell::sync::Lazy;
 use platform_dirs::AppDirs;
 
 // if the feature analytics is enabled we use the real analytics
@@ -45,8 +45,8 @@ macro_rules! empty_analytics {
 /// `~/.config/Meilisearch` on *NIX or *BSD.
 /// `~/Library/ApplicationSupport` on macOS.
 /// `%APPDATA` (= `C:\Users%USERNAME%\AppData\Roaming`) on windows.
-static MEILISEARCH_CONFIG_PATH: Lazy<Option<PathBuf>> =
-    Lazy::new(|| AppDirs::new(Some("Meilisearch"), false).map(|appdir| appdir.config_dir));
+static MEILISEARCH_CONFIG_PATH: LazyLock<Option<PathBuf>> =
+    LazyLock::new(|| AppDirs::new(Some("Meilisearch"), false).map(|appdir| appdir.config_dir));
 
 fn config_user_id_path(db_path: &Path) -> Option<PathBuf> {
     db_path
@@ -155,6 +155,14 @@ impl Analytics {
     pub fn publish<T: Aggregate>(&self, event: T, request: &HttpRequest) {
         if let Some(ref segment) = self.segment {
             let _ = segment.sender.try_send(segment_analytics::Message::new(event, request));
+        }
+    }
+
+    pub fn publish_with_user_agents<T: Aggregate>(&self, event: T, user_agents: HashSet<String>) {
+        if let Some(ref segment) = self.segment {
+            let _ = segment
+                .sender
+                .try_send(segment_analytics::Message::with_user_agents(event, user_agents));
         }
     }
 }

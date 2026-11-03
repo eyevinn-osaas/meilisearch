@@ -9,11 +9,12 @@ use std::sync::atomic::AtomicBool;
 use anyhow::Context;
 use file_store::FileStore;
 use indexmap::IndexMap;
+use meilisearch_types::heed::CommitOrAbort;
 use meilisearch_types::milli::documents::DocumentsBatchReader;
 use meilisearch_types::milli::heed::types::{SerdeJson, Str};
 use meilisearch_types::milli::heed::{Database, EnvOpenOptions, RoTxn, RwTxn};
 use meilisearch_types::milli::progress::Step;
-use meilisearch_types::milli::{FieldDistribution, Index};
+use meilisearch_types::milli::{CreateOrOpen, FieldDistribution, Index};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use tempfile::NamedTempFile;
@@ -120,15 +121,21 @@ fn rebuild_field_distribution(db_path: &Path) -> anyhow::Result<()> {
     }
     .with_context(|| format!("While trying to open {:?}", index_scheduler_path.display()))?;
 
+    let sched_rtxn = env.read_txn()?;
+    let (index_mapping, stats_db) = env
+        .open_databases_and_commit(sched_rtxn, |dbo, sched_rtxn| -> anyhow::Result<_> {
+            let index_mapping: Database<Str, UuidCodec> =
+                try_opening_database(dbo, sched_rtxn, "index-mapping")?;
+            let stats_db: Database<UuidCodec, SerdeJson<IndexStats>> =
+                try_opening_database(dbo, sched_rtxn, "index-stats").with_context(|| {
+                    format!("While trying to open {:?}", index_scheduler_path.display())
+                })?;
+
+            Ok(CommitOrAbort::<_, ()>::Commit((index_mapping, stats_db)))
+        })?
+        .unwrap_commit();
+
     let mut sched_wtxn = env.write_txn()?;
-
-    let index_mapping: Database<Str, UuidCodec> =
-        try_opening_database(&env, &sched_wtxn, "index-mapping")?;
-    let stats_db: Database<UuidCodec, SerdeJson<IndexStats>> =
-        try_opening_database(&env, &sched_wtxn, "index-stats").with_context(|| {
-            format!("While trying to open {:?}", index_scheduler_path.display())
-        })?;
-
     let index_count =
         index_mapping.len(&sched_wtxn).context("while reading the number of indexes")?;
 
@@ -140,7 +147,7 @@ fn rebuild_field_distribution(db_path: &Path) -> anyhow::Result<()> {
         .map(|res| res.map(|(uid, uuid)| (uid.to_owned(), uuid)))
         .collect();
 
-    let progress = meilisearch_types::milli::progress::Progress::default();
+    let progress = meilisearch_types::milli::progress::Progress::quiet();
     let finished = AtomicBool::new(false);
 
     std::thread::scope(|scope| {
@@ -178,7 +185,7 @@ fn rebuild_field_distribution(db_path: &Path) -> anyhow::Result<()> {
             let index = meilisearch_types::milli::Index::new(
                 EnvOpenOptions::new().read_txn_without_tls(),
                 &index_path,
-                false,
+                CreateOrOpen::Open,
             )
             .with_context(|| format!("while opening index {uid} at '{}'", index_path.display()))?;
 
@@ -293,7 +300,7 @@ impl IndexStats {
         Ok(IndexStats {
             number_of_documents: index.number_of_documents(rtxn)?,
             database_size: index.on_disk_size()?,
-            used_database_size: index.used_size()?,
+            used_database_size: index.used_size(rtxn)?,
             field_distribution: index.field_distribution(rtxn)?,
             created_at: index.created_at(rtxn)?,
             updated_at: index.updated_at(rtxn)?,

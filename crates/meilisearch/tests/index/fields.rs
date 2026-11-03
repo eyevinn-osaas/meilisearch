@@ -61,6 +61,22 @@ async fn get_fields_with_documents_and_filters() {
     insta::assert_json_snapshot!((code.as_u16(), response), {
         "[1]" => insta::sorted_redaction(),
     });
+
+    // search parameter should filter
+    // no field should match
+    let (response, code) = index
+        .fields(&ListFieldsPayload {
+            filter: Some(ListFieldsFilterPayload {
+                attribute_patterns: Some(&["title.to*"]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await;
+
+    insta::assert_json_snapshot!((code.as_u16(), response), {
+        "[1]" => insta::sorted_redaction(),
+    });
 }
 
 #[actix_rt::test]
@@ -104,7 +120,7 @@ async fn fields_after_uploading_recipe_and_settings() {
             "is_dairy_free": false,
             "created_at": "2023-01-10T14:30:00Z",
             "updated_at": "2023-06-15T09:15:30Z",
-            "image_url": "https://example.com/images/spaghetti-carbonara.jpg"
+            "image_url": "http://localhost:6666/images/spaghetti-carbonara.jpg"
         }
     ]);
     let (task, code) = index.add_documents(doc, Some("id")).await;

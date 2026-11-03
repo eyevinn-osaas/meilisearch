@@ -2,13 +2,12 @@ use hannoy::distances::{Cosine, Hamming};
 use hannoy::{ItemId, Searched};
 use heed::{RoTxn, RwTxn, Unspecified};
 use ordered_float::OrderedFloat;
-use rand::SeedableRng as _;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
 use crate::progress::Progress;
 use crate::vector::Embeddings;
-use crate::Deadline;
+use crate::{Deadline, MustStopProcessing};
 
 const HANNOY_EF_CONSTRUCTION: usize = 125;
 const HANNOY_M: usize = 16;
@@ -43,31 +42,18 @@ mod hnsw_params {
     }
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Default,
-    Serialize,
-    Deserialize,
-    deserr::Deserr,
-    utoipa::ToSchema,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum VectorStoreBackend {
     #[default]
-    #[deserr(rename = "stable")]
     #[serde(rename = "stable")]
     Arroy,
-    #[deserr(rename = "experimental")]
     #[serde(rename = "experimental")]
     Hannoy,
 }
 
 pub struct VectorStore {
     backend: VectorStoreBackend,
-    database: hannoy::Database<Unspecified>,
+    database: hannoy::Database<'static, Unspecified>,
     embedder_index: u8,
     quantized: bool,
 }
@@ -77,7 +63,7 @@ impl VectorStore {
 
     pub fn new(
         backend: VectorStoreBackend,
-        database: hannoy::Database<Unspecified>,
+        database: hannoy::Database<'static, Unspecified>,
         embedder_index: u8,
         quantized: bool,
     ) -> Self {
@@ -149,21 +135,21 @@ impl VectorStore {
         }
     }
 
-    pub fn change_backend<MSP>(
+    /// Converts the vector store from arroy to hannoy and the other way around.
+    ///
+    /// Note that when changing the backend the misconfigured quantization stores are simply deleted.
+    pub fn change_backend(
         self,
         rtxn: &RoTxn,
         wtxn: &mut RwTxn,
         progress: Progress,
-        must_stop_processing: &MSP,
+        must_stop_processing: &MustStopProcessing,
         available_memory: Option<usize>,
-    ) -> crate::Result<()>
-    where
-        MSP: Fn() -> bool + Sync,
-    {
-        let mut rng = rand::rngs::StdRng::from_entropy();
+    ) -> crate::Result<()> {
+        let mut rng: rand::rngs::StdRng = rand::make_rng();
         if self.backend == VectorStoreBackend::Arroy {
             if self.quantized {
-                self._arroy_to_hannoy_bq::<arroy::distances::BinaryQuantizedCosine, hannoy::distances::Hamming, _>(rtxn, wtxn, &progress, &mut rng, &must_stop_processing)
+                self._arroy_to_hannoy_bq::<arroy::distances::BinaryQuantizedCosine, hannoy::distances::Hamming, _>(rtxn, wtxn, &progress, &mut rng, must_stop_processing)
             } else {
                 let dimensions = self
                     ._arroy_readers(wtxn, self._arroy_angular_db())
@@ -176,8 +162,15 @@ impl VectorStore {
                 for index in vector_store_range_for_embedder(self.embedder_index) {
                     let writer = hannoy::Writer::new(self._hannoy_angular_db(), index, dimensions);
                     let mut builder = writer.builder(&mut rng).progress(progress.clone());
-                    builder.cancel(must_stop_processing);
-                    builder.prepare_arroy_conversion(wtxn)?;
+                    builder.cancel(|| must_stop_processing.get());
+                    match builder.prepare_arroy_conversion(wtxn) {
+                        Ok(()) => (),
+                        // When converting from arroy to hannoy we decide to delete stores
+                        // that are corrupted due to misconfigured quantization that results
+                        // in valid embeddings.
+                        Err(hannoy::Error::InvalidVecDimension { .. }) => writer.clear(wtxn)?,
+                        Err(err) => return Err(err.into()),
+                    }
                     builder.build::<HANNOY_M, HANNOY_M0>(wtxn)?;
                 }
 
@@ -187,7 +180,7 @@ impl VectorStore {
             self._hannoy_to_arroy_bq::<
                 hannoy::distances::Hamming,
                 arroy::distances::BinaryQuantizedCosine,
-                _>(rtxn, wtxn, &progress, &mut rng, available_memory, &must_stop_processing)
+                _>(rtxn, wtxn, &progress, &mut rng, available_memory, must_stop_processing)
         } else {
             let dimensions = self
                 ._hannoy_readers(wtxn, self._hannoy_angular_db())
@@ -218,7 +211,7 @@ impl VectorStore {
         dimension: usize,
         quantizing: bool,
         available_memory: Option<usize>,
-        cancel: &(impl Fn() -> bool + Sync + Send),
+        cancel: &MustStopProcessing,
     ) -> Result<(), crate::Error> {
         for index in vector_store_range_for_embedder(self.embedder_index) {
             if self.backend == VectorStoreBackend::Arroy {
@@ -265,10 +258,18 @@ impl VectorStore {
                 if quantizing && !self.quantized {
                     let writer = writer.prepare_changing_distance::<Hamming>(wtxn)?;
                     hannoy_build(wtxn, &progress, rng, cancel, &writer)?;
+                } else if writer.is_empty(wtxn)? {
+                    // If the writer is empty we switch the distance just in case so that we know that we have the
+                    // correct metadata in stores
+                    if self.quantized {
+                        let writer = writer.prepare_changing_distance::<Hamming>(wtxn)?;
+                        hannoy_build(wtxn, &progress, rng, cancel, &writer)?;
+                    } else {
+                        let writer = writer.prepare_changing_distance::<Cosine>(wtxn)?;
+                        hannoy_build(wtxn, &progress, rng, cancel, &writer)?;
+                    }
                 } else if writer.need_build(wtxn)? {
                     hannoy_build(wtxn, &progress, rng, cancel, &writer)?;
-                } else if writer.is_empty(wtxn)? {
-                    continue;
                 }
             }
         }
@@ -281,7 +282,7 @@ impl VectorStore {
         progress: Progress,
         rng: &mut R,
         dimension: usize,
-        cancel: &(impl Fn() -> bool + Sync + Send),
+        cancel: &MustStopProcessing,
     ) -> Result<(), crate::Error> {
         for index in vector_store_range_for_embedder(self.embedder_index) {
             if self.backend == VectorStoreBackend::Hannoy {
@@ -679,6 +680,7 @@ impl VectorStore {
             .map_err(Into::into)
         }
     }
+
     pub fn item_vectors(&self, rtxn: &RoTxn, item_id: u32) -> crate::Result<Vec<Vec<f32>>> {
         let mut vectors = Vec::new();
 
@@ -757,7 +759,7 @@ impl VectorStore {
     fn _arroy_readers<'a, D: arroy::Distance>(
         &'a self,
         rtxn: &'a RoTxn<'a>,
-        db: arroy::Database<D>,
+        db: arroy::Database<'static, D>,
     ) -> impl Iterator<Item = Result<arroy::Reader<'a, D>, arroy::Error>> + 'a {
         vector_store_range_for_embedder(self.embedder_index).filter_map(move |index| {
             match arroy::Reader::open(rtxn, index, db) {
@@ -775,8 +777,8 @@ impl VectorStore {
     fn _hannoy_readers<'a, D: hannoy::Distance>(
         &'a self,
         rtxn: &'a RoTxn<'a>,
-        db: hannoy::Database<D>,
-    ) -> impl Iterator<Item = Result<hannoy::Reader<D>, hannoy::Error>> + 'a {
+        db: hannoy::Database<'static, D>,
+    ) -> impl Iterator<Item = Result<hannoy::Reader<'a, D>, hannoy::Error>> + 'a {
         vector_store_range_for_embedder(self.embedder_index).filter_map(move |index| {
             match hannoy::Reader::open(rtxn, index, db) {
                 Ok(reader) => match reader.is_empty(rtxn) {
@@ -793,7 +795,7 @@ impl VectorStore {
     fn _arroy_items_in_store<D: arroy::Distance, F, O>(
         &self,
         rtxn: &RoTxn,
-        db: arroy::Database<D>,
+        db: arroy::Database<'static, D>,
         store_id: u8,
         with_items: F,
     ) -> Result<O, arroy::Error>
@@ -812,7 +814,7 @@ impl VectorStore {
     fn _hannoy_items_in_store<D: hannoy::Distance, F, O>(
         &self,
         rtxn: &RoTxn,
-        db: hannoy::Database<D>,
+        db: hannoy::Database<'static, D>,
         store_id: u8,
         with_items: F,
     ) -> Result<O, hannoy::Error>
@@ -831,7 +833,7 @@ impl VectorStore {
     fn _arroy_add_item<D: arroy::Distance>(
         &self,
         wtxn: &mut RwTxn,
-        db: arroy::Database<D>,
+        db: arroy::Database<'static, D>,
         item_id: arroy::ItemId,
         vector: &[f32],
     ) -> Result<(), arroy::Error> {
@@ -850,7 +852,7 @@ impl VectorStore {
     fn _hannoy_add_item<D: hannoy::Distance>(
         &self,
         wtxn: &mut RwTxn,
-        db: hannoy::Database<D>,
+        db: hannoy::Database<'static, D>,
         item_id: hannoy::ItemId,
         vector: &[f32],
     ) -> Result<(), hannoy::Error> {
@@ -869,7 +871,7 @@ impl VectorStore {
     fn _arroy_add_item_in_store<D: arroy::Distance>(
         &self,
         wtxn: &mut RwTxn,
-        db: arroy::Database<D>,
+        db: arroy::Database<'static, D>,
         item_id: arroy::ItemId,
         store_id: u8,
         vector: &[f32],
@@ -884,7 +886,7 @@ impl VectorStore {
     fn _hannoy_add_item_in_store<D: hannoy::Distance>(
         &self,
         wtxn: &mut RwTxn,
-        db: hannoy::Database<D>,
+        db: hannoy::Database<'static, D>,
         item_id: hannoy::ItemId,
         store_id: u8,
         vector: &[f32],
@@ -899,7 +901,7 @@ impl VectorStore {
     fn _arroy_del_item_in_store<D: arroy::Distance>(
         &self,
         wtxn: &mut RwTxn,
-        db: arroy::Database<D>,
+        db: arroy::Database<'static, D>,
         item_id: arroy::ItemId,
         store_id: u8,
         dimensions: usize,
@@ -912,7 +914,7 @@ impl VectorStore {
     fn _hannoy_del_item_in_store<D: hannoy::Distance>(
         &self,
         wtxn: &mut RwTxn,
-        db: hannoy::Database<D>,
+        db: hannoy::Database<'static, D>,
         item_id: hannoy::ItemId,
         store_id: u8,
         dimensions: usize,
@@ -925,7 +927,7 @@ impl VectorStore {
     fn _arroy_clear_store<D: arroy::Distance>(
         &self,
         wtxn: &mut RwTxn,
-        db: arroy::Database<D>,
+        db: arroy::Database<'static, D>,
         store_id: u8,
         dimensions: usize,
     ) -> Result<(), arroy::Error> {
@@ -937,7 +939,7 @@ impl VectorStore {
     fn _hannoy_clear_store<D: hannoy::Distance>(
         &self,
         wtxn: &mut RwTxn,
-        db: hannoy::Database<D>,
+        db: hannoy::Database<'static, D>,
         store_id: u8,
         dimensions: usize,
     ) -> Result<(), hannoy::Error> {
@@ -949,7 +951,7 @@ impl VectorStore {
     fn _arroy_del_item<D: arroy::Distance>(
         &self,
         wtxn: &mut RwTxn,
-        db: arroy::Database<D>,
+        db: arroy::Database<'static, D>,
         item_id: arroy::ItemId,
         vector: &[f32],
     ) -> Result<bool, arroy::Error> {
@@ -967,7 +969,7 @@ impl VectorStore {
     fn _hannoy_del_item<D: hannoy::Distance>(
         &self,
         wtxn: &mut RwTxn,
-        db: hannoy::Database<D>,
+        db: hannoy::Database<'static, D>,
         item_id: hannoy::ItemId,
         vector: &[f32],
     ) -> Result<bool, hannoy::Error> {
@@ -985,7 +987,7 @@ impl VectorStore {
     fn _arroy_nns_by_item<D: arroy::Distance>(
         &self,
         rtxn: &RoTxn,
-        db: arroy::Database<D>,
+        db: arroy::Database<'static, D>,
         item: ItemId,
         limit: usize,
         filter: Option<&RoaringBitmap>,
@@ -1013,7 +1015,7 @@ impl VectorStore {
     fn _hannoy_nns_by_item<D: hannoy::Distance>(
         &self,
         rtxn: &RoTxn,
-        db: hannoy::Database<D>,
+        db: hannoy::Database<'static, D>,
         item: ItemId,
         limit: usize,
         filter: Option<&RoaringBitmap>,
@@ -1041,7 +1043,7 @@ impl VectorStore {
     fn _arroy_nns_by_vector<D: arroy::Distance>(
         &self,
         rtxn: &RoTxn,
-        db: arroy::Database<D>,
+        db: arroy::Database<'static, D>,
         vector: &[f32],
         limit: usize,
         filter: Option<&RoaringBitmap>,
@@ -1069,7 +1071,7 @@ impl VectorStore {
     fn _hannoy_nns_by_vector<D: hannoy::Distance>(
         &self,
         rtxn: &RoTxn,
-        db: hannoy::Database<D>,
+        db: hannoy::Database<'static, D>,
         vector: &[f32],
         limit: usize,
         filter: Option<&RoaringBitmap>,
@@ -1097,19 +1099,21 @@ impl VectorStore {
         Ok(results)
     }
 
-    fn _arroy_angular_db(&self) -> arroy::Database<arroy::distances::Cosine> {
+    fn _arroy_angular_db(&self) -> arroy::Database<'static, arroy::distances::Cosine> {
         self.database.remap_types()
     }
 
-    fn _arroy_quantized_db(&self) -> arroy::Database<arroy::distances::BinaryQuantizedCosine> {
+    fn _arroy_quantized_db(
+        &self,
+    ) -> arroy::Database<'static, arroy::distances::BinaryQuantizedCosine> {
         self.database.remap_types()
     }
 
-    fn _hannoy_angular_db(&self) -> hannoy::Database<Cosine> {
+    fn _hannoy_angular_db(&self) -> hannoy::Database<'static, Cosine> {
         self.database.remap_data_type()
     }
 
-    fn _hannoy_quantized_db(&self) -> hannoy::Database<Hamming> {
+    fn _hannoy_quantized_db(&self) -> hannoy::Database<'static, Hamming> {
         self.database.remap_data_type()
     }
 
@@ -1119,7 +1123,7 @@ impl VectorStore {
         hannoy_wtxn: &mut RwTxn,
         progress: &Progress,
         rng: &mut R,
-        cancel: &(impl Fn() -> bool + Sync + Send),
+        cancel: &MustStopProcessing,
     ) -> crate::Result<()>
     where
         R: rand::Rng + rand::SeedableRng,
@@ -1133,6 +1137,10 @@ impl VectorStore {
                 match arroy::Reader::open(arroy_rtxn, index, self.database.remap_types()) {
                     Ok(reader) => reader,
                     Err(arroy::Error::MissingMetadata(_)) => continue,
+                    Err(arroy::Error::UnmatchingDistance { .. }) => {
+                        clear_arroy_store(hannoy_wtxn, self.database.remap_types(), index)?;
+                        continue;
+                    }
                     Err(err) => return Err(err.into()),
                 };
             let dimensions = arroy_reader.dimensions();
@@ -1161,7 +1169,7 @@ impl VectorStore {
         progress: &Progress,
         rng: &mut R,
         available_memory: Option<usize>,
-        cancel: &(impl Fn() -> bool + Sync + Send),
+        cancel: &MustStopProcessing,
     ) -> crate::Result<()>
     where
         R: rand::Rng + rand::SeedableRng,
@@ -1205,6 +1213,159 @@ impl VectorStore {
         }
         Ok(())
     }
+
+    /// Returns the quantization status as known to the store.
+    pub fn clean_stores(self, wtxn: &mut RwTxn) -> crate::Result<Option<QuantizationStatus>> {
+        let mut store_indexes = vector_store_range_for_embedder(self.embedder_index);
+
+        match self.backend {
+            VectorStoreBackend::Arroy => {
+                use arroy::distances::{BinaryQuantizedCosine, Cosine};
+
+                let store_action = loop {
+                    match store_indexes.next() {
+                        Some(index) => {
+                            match arroy::Reader::<BinaryQuantizedCosine>::open(
+                                wtxn,
+                                index,
+                                self.database.remap_types(),
+                            ) {
+                                Ok(_) => break QuantizationStatus::Quantized,
+                                Err(arroy::Error::MissingMetadata(_)) => continue,
+                                Err(arroy::Error::UnmatchingDistance { .. }) => {
+                                    break QuantizationStatus::NonQuantized
+                                }
+                                Err(err) => return Err(err.into()),
+                            }
+                        }
+                        None => return Ok(None),
+                    }
+                };
+
+                for index in store_indexes {
+                    match store_action {
+                        QuantizationStatus::Quantized => {
+                            match arroy::Reader::<BinaryQuantizedCosine>::open(
+                                wtxn,
+                                index,
+                                self.database.remap_types(),
+                            ) {
+                                Ok(_) => (),
+                                Err(arroy::Error::MissingMetadata(_)) => (),
+                                Err(arroy::Error::UnmatchingDistance { .. }) => {
+                                    clear_arroy_store(wtxn, self.database.remap_types(), index)?;
+                                }
+                                Err(err) => return Err(err.into()),
+                            }
+                        }
+                        QuantizationStatus::NonQuantized => {
+                            match arroy::Reader::<Cosine>::open(
+                                wtxn,
+                                index,
+                                self.database.remap_types(),
+                            ) {
+                                Ok(_) => (),
+                                Err(arroy::Error::MissingMetadata(_)) => (),
+                                Err(arroy::Error::UnmatchingDistance { .. }) => {
+                                    clear_arroy_store(wtxn, self.database.remap_types(), index)?;
+                                }
+                                Err(err) => return Err(err.into()),
+                            }
+                        }
+                    }
+                }
+
+                Ok(Some(store_action))
+            }
+            VectorStoreBackend::Hannoy => {
+                use hannoy::distances::{Cosine, Hamming};
+
+                let store_action = loop {
+                    match store_indexes.next() {
+                        Some(index) => {
+                            match hannoy::Reader::<Hamming>::open(
+                                wtxn,
+                                index,
+                                self.database.remap_types(),
+                            ) {
+                                Ok(_) => break QuantizationStatus::Quantized,
+                                Err(hannoy::Error::MissingMetadata(_)) => continue,
+                                Err(hannoy::Error::UnmatchingDistance { .. }) => {
+                                    break QuantizationStatus::NonQuantized
+                                }
+                                Err(err) => return Err(err.into()),
+                            }
+                        }
+                        None => return Ok(None),
+                    }
+                };
+
+                for index in store_indexes {
+                    match store_action {
+                        QuantizationStatus::Quantized => {
+                            match hannoy::Reader::<Hamming>::open(
+                                wtxn,
+                                index,
+                                self.database.remap_types(),
+                            ) {
+                                Ok(_) => (),
+                                Err(hannoy::Error::MissingMetadata(_)) => (),
+                                Err(hannoy::Error::UnmatchingDistance { .. }) => {
+                                    clear_hannoy_store(wtxn, self.database, index)?;
+                                }
+                                Err(err) => return Err(err.into()),
+                            }
+                        }
+                        QuantizationStatus::NonQuantized => {
+                            match hannoy::Reader::<Cosine>::open(
+                                wtxn,
+                                index,
+                                self.database.remap_types(),
+                            ) {
+                                Ok(_) => (),
+                                Err(hannoy::Error::MissingMetadata(_)) => (),
+                                Err(hannoy::Error::UnmatchingDistance { .. }) => {
+                                    clear_hannoy_store(wtxn, self.database, index)?;
+                                }
+                                Err(err) => return Err(err.into()),
+                            }
+                        }
+                    }
+                }
+
+                Ok(Some(store_action))
+            }
+        }
+    }
+}
+
+pub enum QuantizationStatus {
+    Quantized,
+    NonQuantized,
+}
+
+fn clear_arroy_store(
+    wtxn: &mut RwTxn<'_>,
+    database: arroy::Database<'static, Unspecified>,
+    index: u16,
+) -> arroy::Result<()> {
+    use arroy::distances::Cosine;
+
+    // The metadata are not checked when opening a writer so we can use Cosine
+    // or anything as a Distance, same thing for the dimensions.
+    arroy::Writer::<Cosine>::new(database.remap_types(), index, 0).clear(wtxn)
+}
+
+fn clear_hannoy_store(
+    wtxn: &mut RwTxn<'_>,
+    database: hannoy::Database<'static, Unspecified>,
+    index: u16,
+) -> hannoy::Result<()> {
+    use hannoy::distances::Cosine;
+
+    // The metadata are not checked when opening a writer so we can use Cosine
+    // or anything as a Distance, same thing for the dimensions.
+    hannoy::Writer::<Cosine>::new(database.remap_types(), index, 0).clear(wtxn)
 }
 
 fn arroy_build<R, D>(
@@ -1212,7 +1373,7 @@ fn arroy_build<R, D>(
     progress: &Progress,
     rng: &mut R,
     available_memory: Option<usize>,
-    cancel: &(impl Fn() -> bool + Sync + Send),
+    cancel: &MustStopProcessing,
     writer: &arroy::Writer<D>,
 ) -> Result<(), crate::Error>
 where
@@ -1221,7 +1382,10 @@ where
 {
     let mut builder = writer.builder(rng);
     let builder = builder.progress(|step| progress.update_progress_from_arroy(step));
-    builder.available_memory(available_memory.unwrap_or(usize::MAX)).cancel(cancel).build(wtxn)?;
+    builder
+        .available_memory(available_memory.unwrap_or(usize::MAX))
+        .cancel(|| cancel.get())
+        .build(wtxn)?;
     Ok(())
 }
 
@@ -1229,7 +1393,7 @@ fn hannoy_build<R, D>(
     wtxn: &mut RwTxn<'_>,
     progress: &Progress,
     rng: &mut R,
-    cancel: &(impl Fn() -> bool + Sync + Send),
+    cancel: &MustStopProcessing,
     writer: &hannoy::Writer<D>,
 ) -> Result<(), crate::Error>
 where
@@ -1238,7 +1402,7 @@ where
 {
     let mut builder = writer.builder(rng).progress(progress.clone());
     builder
-        .cancel(cancel)
+        .cancel(|| cancel.get())
         .ef_construction(HANNOY_EF_CONSTRUCTION)
         .build::<HANNOY_M, HANNOY_M0>(wtxn)?;
     Ok(())
@@ -1248,7 +1412,7 @@ fn hannoy_rebuild_graph<R, D>(
     wtxn: &mut RwTxn<'_>,
     progress: &Progress,
     rng: &mut R,
-    cancel: &(impl Fn() -> bool + Sync + Send),
+    cancel: &MustStopProcessing,
     writer: &hannoy::Writer<D>,
 ) -> Result<(), crate::Error>
 where
@@ -1257,7 +1421,7 @@ where
 {
     let mut builder = writer.builder(rng).progress(progress.clone());
     builder
-        .cancel(cancel)
+        .cancel(|| cancel.get())
         .ef_construction(HANNOY_EF_CONSTRUCTION)
         .force_rebuild::<HANNOY_M, HANNOY_M0>(wtxn)?;
     Ok(())

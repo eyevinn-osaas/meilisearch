@@ -14,8 +14,10 @@ use milli::proximity::ProximityPrecision;
 pub use milli::update::ChatSettings;
 use milli::update::Setting;
 use milli::vector::db::IndexEmbeddingConfig;
-use milli::vector::VectorStoreBackend;
-use milli::{Criterion, CriterionError, FilterableAttributesRule, Index, DEFAULT_VALUES_PER_FACET};
+use milli::{
+    Criterion, CriterionError, FilterableAttributesRule, ForeignKey, Index,
+    DEFAULT_VALUES_PER_FACET,
+};
 use serde::{Deserialize, Serialize, Serializer};
 use utoipa::ToSchema;
 
@@ -74,101 +76,85 @@ fn validate_min_word_size_for_typo_setting<E: DeserializeError>(
     Ok(s)
 }
 
-/// Configures the minimum word length required before typos are allowed.
+/// Minimum word length required before typos are allowed.
 ///
-/// This helps prevent matching very short words with typos, which can lead
-/// to irrelevant results.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Deserr, ToSchema)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-#[deserr(deny_unknown_fields, rename_all = camelCase, validate = validate_min_word_size_for_typo_setting -> DeserrJsonError<InvalidSettingsTypoTolerance>)]
+/// This helps prevent matching very short words with typos, which can lead to irrelevant results.
+#[routes::request(setting, no_error, validate = validate_min_word_size_for_typo_setting -> DeserrJsonError<InvalidSettingsTypoTolerance>)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MinWordSizeTyposSetting {
-    /// The minimum word length required to accept one typo. Words shorter
-    /// than this value must match exactly. For example, if set to `5`, the
-    /// word "apple" (5 letters) can have one typo, but "app" (3 letters)
-    /// cannot. Defaults to `5`.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default)]
-    #[schema(value_type = Option<u8>, example = json!(5))]
+    /// Minimum word length to accept one typo. Shorter words must match exactly. For example, if set to 5, "apple" can have one typo but "app" cannot.
+    #[request(schema_type = Option<u8>, schema_default = 5, example = json!(5), skip_serializing_if = "Setting::is_not_set")]
     pub one_typo: Setting<u8>,
-    /// The minimum word length required to accept two typos. Words shorter
-    /// than this value can have at most one typo. For example, if set to `9`,
-    /// the word "computing" (9 letters) can have two typos. Must be greater
-    /// than or equal to `oneTypo`. Defaults to `9`.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default)]
-    #[schema(value_type = Option<u8>, example = json!(9))]
+    /// Minimum word length to accept two typos. Must be greater than or equal to `oneTypo`. For example, if set to 9, "computing" can have two typos.
+    #[request(schema_type = Option<u8>, schema_default = 9, example = json!(9), skip_serializing_if = "Setting::is_not_set")]
     pub two_typos: Setting<u8>,
 }
 
-/// Configuration for typo tolerance in search queries.
-///
-/// Typo tolerance allows Meilisearch to match documents even when search
-/// terms contain spelling mistakes.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Deserr, ToSchema)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-#[deserr(deny_unknown_fields, rename_all = camelCase, where_predicate = __Deserr_E: deserr::MergeWithError<DeserrJsonError<InvalidSettingsTypoTolerance>>)]
+/// Typo tolerance: how spelling mistakes in queries are handled.
+#[routes::request(setting, no_error, where_predicate = __Deserr_E: deserr::MergeWithError<DeserrJsonError<InvalidSettingsTypoTolerance>>)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TypoSettings {
-    /// When `true`, enables typo tolerance for search queries. When `false`,
-    /// only exact matches are returned. Defaults to `true`.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default)]
-    #[schema(value_type = Option<bool>, example = json!(true))]
+    /// When true, typo tolerance is enabled. When false, only exact matches are returned.
+    #[request(
+        schema_type = Option<bool>,
+        schema_default = true,
+        example = json!(true),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub enabled: Setting<bool>,
-    /// Configures the minimum word length before typos are allowed. Contains
-    /// `oneTypo` (min length for 1 typo) and `twoTypos` (min length for 2
-    /// typos) settings.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsTypoTolerance>)]
-    #[schema(value_type = Option<MinWordSizeTyposSetting>, example = json!({ "oneTypo": 5, "twoTypo": 9 }))]
+    /// Minimum word length before typos are allowed. Contains `oneTypo` (min length for 1 typo) and `twoTypos` (min length for 2 typos). Example: `{ "oneTypo": 5, "twoTypos": 9 }`.
+    #[request(
+        schema_type = Option<MinWordSizeTyposSetting>,
+        error = DeserrJsonError<InvalidSettingsTypoTolerance>,
+        schema_default = json!({ "oneTypo": 5, "twoTypos": 9 }),
+        example = json!({ "oneTypo": 5, "twoTypos": 9 }),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub min_word_size_for_typos: Setting<MinWordSizeTyposSetting>,
-    /// A list of words for which typo tolerance should be disabled. Use this
-    /// for brand names, technical terms, or other words that must be matched
-    /// exactly. Example: `["iPhone", "macOS"]`.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default)]
-    #[schema(value_type = Option<BTreeSet<String>>, example = json!(["iPhone", "phone"]))]
+    /// Words for which typo tolerance is disabled. Use for brand names or terms that must match exactly.
+    #[request(
+        schema_type = Option<BTreeSet<String>>,
+        schema_default = json!([]),
+        example = json!(["iPhone", "phone"]),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub disable_on_words: Setting<BTreeSet<String>>,
-    /// A list of attributes for which typo tolerance should be disabled.
-    /// Searches in these attributes will only return exact matches. Useful
-    /// for fields like product codes or IDs.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default)]
-    #[schema(value_type = Option<BTreeSet<String>>, example = json!(["uuid", "url"]))]
+    /// Attributes for which typo tolerance is disabled. Those attributes only return exact matches. Useful for fields like product codes or IDs.
+    #[request(
+        schema_type = Option<BTreeSet<String>>,
+        schema_default = json!([]),
+        example = json!(["uuid", "url"]),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub disable_on_attributes: Setting<BTreeSet<String>>,
-    /// When `true`, disables typo tolerance on numeric tokens. This prevents
-    /// numbers like `123` from matching `132`. Defaults to `false`.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default)]
-    #[schema(value_type = Option<bool>, example = json!(true))]
+    /// When true, typo tolerance is disabled on numeric tokens. For example, 123 will not match 132.
+    #[request(
+        schema_type = Option<bool>,
+        schema_default = false,
+        example = json!(false),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub disable_on_numbers: Setting<bool>,
 }
 
-/// Faceting configuration settings
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Deserr, ToSchema)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-#[deserr(rename_all = camelCase, deny_unknown_fields)]
+/// Faceting: maximum number of facet values and how they are sorted.
+#[routes::request(setting, no_error)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FacetingSettings {
-    /// Maximum number of facet values returned for each facet
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default)]
-    #[schema(value_type = Option<usize>, example = json!(10))]
+    /// Maximum number of facet values returned per facet. Values are sorted in ascending lexicographical order.
+    #[request(schema_default = 100, example = json!(100), schema_type = Option<usize>, skip_serializing_if = "Setting::is_not_set")]
     pub max_values_per_facet: Setting<usize>,
-    /// How facet values should be sorted (by count or alphabetically)
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default)]
-    #[schema(value_type = Option<BTreeMap<String, FacetValuesSort>>, example = json!({ "genre": FacetValuesSort::Count }))]
+    /// Sort order per facet: by descending count (`count`) or ascending alphanumeric (`alpha`). Key `*` applies to all facets.
+    #[request(schema_type = Option<BTreeMap<String, FacetValuesSort>>, schema_default = json!({ "*": "alpha" }), example = json!({ "*": FacetValuesSort::Alpha }), skip_serializing_if = "Setting::is_not_set")]
     pub sort_facet_values_by: Setting<BTreeMap<String, FacetValuesSort>>,
 }
 
-/// Pagination configuration settings
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Deserr, ToSchema)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-#[deserr(rename_all = camelCase, deny_unknown_fields)]
+/// Pagination: cap on how many results a search can return.
+#[routes::request(setting, no_error)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PaginationSettings {
-    /// Maximum number of hits that can be returned
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default)]
-    #[schema(value_type = Option<usize>, example = json!(250))]
+    /// Maximum number of search results Meilisearch can return. Limit and offset cannot go beyond this value.
+    #[request(schema_default = 1000, schema_type = Option<usize>, example = json!(1000), skip_serializing_if = "Setting::is_not_set")]
     pub max_total_hits: Setting<NonZeroUsize>,
 }
 
@@ -189,22 +175,16 @@ impl MergeWithError<milli::CriterionError> for DeserrJsonError<InvalidSettingsRa
 #[derive(Default, Serialize, Deserialize, PartialEq, Eq, Clone, ToSchema)]
 #[repr(transparent)]
 #[serde(transparent)]
-/// "Technical" type that is required due to utoipa.
+/// Configuration for one [embedder](https://www.meilisearch.com/docs/learn/ai_powered_search/getting_started_with_ai_search) used for semantic and hybrid search.
 ///
-/// We did not find a way to implement [`utoipa::ToSchema`] for the
-/// [`Setting`] enum, but most types can use the `value_type` macro parameter
-/// to workaround that issue.
-///
-/// However that type is used in the settings route, including through the
-/// macro that auto-generate all the settings route, so we can't remap the
-/// `value_type`.
+/// Set `source` (`openAi`, `huggingFace`, `ollama`, `rest`, `userProvided`), then the options that apply: `model`, `apiKey`, `documentTemplate`, `dimensions`, `url`, etc.
 pub struct SettingEmbeddingSettings {
-    /// Configuration for this embedder. Includes the source (openAi,
-    /// huggingFace, ollama, rest, userProvided), model settings, API
-    /// credentials, and document template for generating embeddings.
     #[schema(inline, value_type = Option<crate::milli::vector::settings::EmbeddingSettings>)]
     pub inner: Setting<crate::milli::vector::settings::EmbeddingSettings>,
 }
+
+// no deserr impl
+impl routes::RequestBody for SettingEmbeddingSettings {}
 
 impl fmt::Debug for SettingEmbeddingSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -224,175 +204,234 @@ impl<E: DeserializeError> Deserr<E> for SettingEmbeddingSettings {
     }
 }
 
-/// Holds all the settings for an index. `T` can either be `Checked` if
-/// they represents settings whose validity is guaranteed, or `Unchecked` if
-/// they need to be validated. In the later case, a call to `check` will
-/// return a `Settings<Checked>` from a `Settings<Unchecked>`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Deserr, ToSchema)]
-#[serde(
-    deny_unknown_fields,
-    rename_all = "camelCase",
-    bound(serialize = "T: Serialize", deserialize = "T: Deserialize<'static>")
-)]
-#[deserr(error = DeserrJsonError, rename_all = camelCase, deny_unknown_fields)]
-#[schema(rename_all = "camelCase")]
+/// Index settings: every option you can configure for search and index behavior.
+///
+/// Used as the request body for PATCH settings. Only the fields you send are updated; pass `null` to reset a setting to its default.
+///
+/// See also: [Configuring index settings on the Cloud](https://www.meilisearch.com/docs/learn/configuration/configuring_index_settings).
+#[routes::request(setting)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Settings<T> {
-    /// Fields displayed in the returned documents.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsDisplayedAttributes>)]
-    #[schema(value_type = Option<Vec<String>>, example = json!(["id", "title", "description", "url"]))]
+    /// Fields returned in search results. Affects only search endpoints, not get-document endpoints. See [displayed and searchable attributes](https://www.meilisearch.com/docs/learn/relevancy/displayed_searchable_attributes).
+    #[request(
+        error = DeserrJsonError<InvalidSettingsDisplayedAttributes>,
+        schema_type = Option<Vec<String>>,
+        schema_default = json!(["*"]),
+        example = json!(["id", "title", "description", "url"]),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub displayed_attributes: WildcardSetting,
 
-    /// Fields in which to search for matching query words sorted by order of
-    /// importance.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsSearchableAttributes>)]
-    #[schema(value_type = Option<Vec<String>>, example = json!(["title", "description"]))]
+    /// Fields searched for query words, in order of importance. Defines [attribute ranking order](https://www.meilisearch.com/docs/learn/relevancy/attribute_ranking_order). See [displayed and searchable attributes](https://www.meilisearch.com/docs/learn/relevancy/displayed_searchable_attributes).
+    #[request(
+        schema_type = Option<Vec<String>>,
+        error = DeserrJsonError<InvalidSettingsSearchableAttributes>,
+        schema_default = json!(["*"]),
+        example = json!(["title", "description"]),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub searchable_attributes: WildcardSetting,
 
-    /// Attributes to use for faceting and filtering.
-    /// See [Filtering and Faceted
-    /// Search](https://meilisearch.com/docs/learn/filtering_and_sorting/search_with_facet_filters).
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsFilterableAttributes>)]
-    #[schema(value_type = Option<Vec<FilterableAttributesRule>>, example = json!(["release_date", "genre"]))]
+    /// Attributes that can be used as [filters](https://www.meilisearch.com/docs/learn/filtering_and_sorting/filter_search_results) and [facets](https://www.meilisearch.com/docs/learn/filtering_and_sorting/search_with_facet_filters). Strings or objects with `attributePatterns` and `features`.
+    #[request(
+        schema_type = Option<Vec<FilterableAttributesRule>>,
+        error = DeserrJsonError<InvalidSettingsFilterableAttributes>,
+        schema_default = json!([]),
+        example = json!(["genres", "director", {"attributePatterns": ["*_ratings"], "features": {"facetSearch": false, "filter": {"equality": true, "comparison": true}}}]),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub filterable_attributes: Setting<Vec<FilterableAttributesRule>>,
 
-    /// Attributes to use when sorting search results.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsSortableAttributes>)]
-    #[schema(value_type = Option<Vec<String>>, example = json!(["release_date"]))]
+    /// Attributes that can be used to [sort search results](https://www.meilisearch.com/docs/learn/filtering_and_sorting/sort_search_results).
+    #[request(
+        schema_type = Option<Vec<String>>,
+        error = DeserrJsonError<InvalidSettingsSortableAttributes>,
+        schema_default = json!([]),
+        example = json!(["release_date"]),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub sortable_attributes: Setting<BTreeSet<String>>,
 
-    /// List of ranking rules sorted by order of importance. The order is
-    /// customizable. [A list of ordered built-in ranking
-    /// rules](https://www.meilisearch.com/docs/learn/relevancy/relevancy).
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsRankingRules>)]
-    #[schema(value_type = Option<Vec<String>>, example = json!([RankingRuleView::Words, RankingRuleView::Typo, RankingRuleView::Proximity, RankingRuleView::Attribute, RankingRuleView::Exactness]))]
+    /// Foreign keys to use for cross-index filtering search.
+    #[request(
+        default,
+        schema_type = Option<Vec<ForeignKey>>,
+        error = DeserrJsonError<InvalidSettingsForeignKeys>,
+        example = json!([{"foreignIndexUid": "products", "fieldName": "productId"}]),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
+    pub foreign_keys: Setting<Vec<ForeignKey>>,
+
+    /// [Ranking rules](https://www.meilisearch.com/docs/learn/relevancy/ranking_rules) in order of importance. Built-in rules and custom sort rules (`attribute:asc` or `attribute:desc`).
+    #[request(
+        schema_type = Option<Vec<String>>,
+        error = DeserrJsonError<InvalidSettingsRankingRules>,
+        schema_default = json!(["words", "typo", "proximity", "attributeRank", "sort", "wordPosition", "exactness"]),
+        example = json!(["words", "typo", "proximity", "attributeRank", "sort", "wordPosition", "exactness"]),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub ranking_rules: Setting<Vec<RankingRuleView>>,
 
-    /// List of words ignored when present in search queries.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsStopWords>)]
-    #[schema(value_type = Option<Vec<String>>, example = json!(["the", "a", "them", "their"]))]
+    /// Words ignored when present in search queries.
+    #[request(
+        schema_type = Option<Vec<String>>,
+        error = DeserrJsonError<InvalidSettingsStopWords>,
+        schema_default = json!([]),
+        example = json!(["the", "a"]),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub stop_words: Setting<BTreeSet<String>>,
 
-    /// List of characters not delimiting where one term begins and ends.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsNonSeparatorTokens>)]
-    #[schema(value_type = Option<Vec<String>>, example = json!([" ", "\n"]))]
+    /// Characters that are not treated as word separators. Removed from the default separator set.
+    #[request(
+        error = DeserrJsonError<InvalidSettingsNonSeparatorTokens>,
+        schema_type = Option<Vec<String>>,
+        schema_default = json!([]),
+        example = json!(["@", "#"]),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub non_separator_tokens: Setting<BTreeSet<String>>,
 
-    /// List of characters delimiting where one term begins and ends.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsSeparatorTokens>)]
-    #[schema(value_type = Option<Vec<String>>, example = json!(["S"]))]
+    /// Characters that delimit words. Added on top of the default separators.
+    #[request(
+        error = DeserrJsonError<InvalidSettingsSeparatorTokens>,
+        schema_type = Option<Vec<String>>,
+        schema_default = json!([]),
+        example = json!(["|"]),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub separator_tokens: Setting<BTreeSet<String>>,
 
-    /// List of strings Meilisearch should parse as a single term.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsDictionary>)]
-    #[schema(value_type = Option<Vec<String>>, example = json!(["iPhone pro"]))]
+    /// Strings Meilisearch parses as a single term. Useful for names or domain terms.
+    #[request(
+        error = DeserrJsonError<InvalidSettingsDictionary>,
+        schema_type = Option<Vec<String>>,
+        schema_default = json!([]),
+        example = json!(["J. R. R."]),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub dictionary: Setting<BTreeSet<String>>,
 
-    /// List of associated words treated similarly. A word associated to an
-    /// array of word as synonyms.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsSynonyms>)]
-    #[schema(value_type = Option<BTreeMap<String, Vec<String>>>, example = json!({ "he": ["she", "they", "them"], "phone": ["iPhone", "android"]}))]
+    /// Pairs of words or phrases treated as equivalent for search. Key maps to an array of [synonyms](https://www.meilisearch.com/docs/learn/relevancy/synonyms).
+    #[request(
+        error = DeserrJsonError<InvalidSettingsSynonyms>,
+        schema_type = Option<BTreeMap<String, Vec<String>>>,
+        schema_default = json!({}),
+        example = json!({ "phone": ["iPhone"] }),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub synonyms: Setting<BTreeMap<String, Vec<String>>>,
 
-    /// Search returns documents with distinct (different) values of the given
-    /// field.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsDistinctAttribute>)]
-    #[schema(value_type = Option<String>, example = json!("sku"))]
+    /// Field whose value must be unique in the returned documents. One document per distinct value. See [distinct attribute](https://www.meilisearch.com/docs/learn/relevancy/distinct_attribute).
+    #[request(
+        default,
+        error = DeserrJsonError<InvalidSettingsDistinctAttribute>,
+        schema_type = Option<String>,
+        example = json!("sku"),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub distinct_attribute: Setting<String>,
 
-    /// Precision level when calculating the proximity ranking rule.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsProximityPrecision>)]
-    #[schema(value_type = Option<String>, example = json!(ProximityPrecisionView::ByAttribute))]
+    /// Precision for the proximity ranking rule and phrase search: `byWord` (exact distance) or `byAttribute` (same attribute).
+    #[request(
+        error = DeserrJsonError<InvalidSettingsProximityPrecision>,
+        schema_type = Option<String>,
+        schema_default = json!("byWord"),
+        example = json!(ProximityPrecisionView::ByWord),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub proximity_precision: Setting<ProximityPrecisionView>,
 
-    /// Typo tolerance settings for controlling how Meilisearch handles
-    /// spelling mistakes in search queries. Configure minimum word lengths,
-    /// disable on specific words or attributes.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsTypoTolerance>)]
-    #[schema(value_type = Option<TypoSettings>, example = json!({ "enabled": true, "disableOnAttributes": ["title"]}))]
+    /// [Typo tolerance](https://www.meilisearch.com/docs/learn/relevancy/typo_tolerance_settings): enable/disable, minimum word length for typos, and where to disable it.
+    #[request(
+        error = DeserrJsonError<InvalidSettingsTypoTolerance>,
+        schema_type = Option<TypoSettings>,
+        schema_default = json!({ "enabled": true, "minWordSizeForTypos": { "oneTypo": 5, "twoTypos": 9 }, "disableOnWords": [], "disableOnAttributes": [], "disableOnNumbers": false }),
+        example = json!({ "enabled": true, "disableOnAttributes": ["title"] }),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub typo_tolerance: Setting<TypoSettings>,
 
-    /// Faceting settings for controlling facet behavior. Configure maximum
-    /// facet values returned and sorting order for facet values.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsFaceting>)]
-    #[schema(value_type = Option<FacetingSettings>, example = json!({ "maxValuesPerFacet": 10, "sortFacetValuesBy": { "genre": FacetValuesSort::Count }}))]
+    /// Related to [faceting](https://www.meilisearch.com/docs/learn/filtering_and_sorting/search_with_facet_filters): max facet values per facet and how facet values are sorted.
+    #[request(
+        error = DeserrJsonError<InvalidSettingsFaceting>,
+        schema_type = Option<FacetingSettings>,
+        schema_default = json!({ "maxValuesPerFacet": 100, "sortFacetValuesBy": { "*": "alpha" } }),
+        example = json!({ "maxValuesPerFacet": 100, "sortFacetValuesBy": { "genre": "count" } }),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub faceting: Setting<FacetingSettings>,
 
-    /// Pagination settings for controlling the maximum number of results
-    /// that can be returned. Set `maxTotalHits` to limit how far users can
-    /// paginate into results.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsPagination>)]
-    #[schema(value_type = Option<PaginationSettings>, example = json!({ "maxValuesPerFacet": 10, "sortFacetValuesBy": { "genre": FacetValuesSort::Count }}))]
+    /// Related to [pagination](https://www.meilisearch.com/docs/guides/front_end/pagination): maximum number of results a search can return.
+    #[request(
+        error = DeserrJsonError<InvalidSettingsPagination>,
+        schema_type = Option<PaginationSettings>,
+        schema_default = json!({ "maxTotalHits": 1000 }),
+        example = json!({ "maxTotalHits": 1000 }),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub pagination: Setting<PaginationSettings>,
 
-    /// Embedder required for performing semantic search queries.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsEmbedders>)]
-    #[schema(value_type = Option<BTreeMap<String, SettingEmbeddingSettings>>)]
+    /// [Embedders](https://www.meilisearch.com/docs/learn/ai_powered_search/getting_started_with_ai_search) used for semantic and [hybrid search](https://www.meilisearch.com/docs/learn/ai_powered_search/getting_started_with_ai_search). Map of embedder name to config (`source`, `model`, `documentTemplate`, etc.).
+    #[request(
+        error = DeserrJsonError<InvalidSettingsEmbedders>,
+        schema_type = Option<BTreeMap<String, crate::milli::vector::settings::EmbeddingSettings>>,
+        schema_default = json!({}),
+        example = json!({ "default": { "source": "openAi", "model": "text-embedding-3-small", "documentTemplate": "{{doc.title}}: {{doc.overview}}" } }), nullable = true,
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub embedders: Setting<BTreeMap<String, SettingEmbeddingSettings>>,
 
-    /// Maximum duration of a search query.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsSearchCutoffMs>)]
-    #[schema(value_type = Option<u64>, example = json!(50))]
+    /// Maximum duration of a search in milliseconds. If reached, the search stops and returns results computed so far. When null, 1500 ms is used.
+    #[request(
+        default, error = DeserrJsonError<InvalidSettingsSearchCutoffMs>,
+        schema_type = Option<u64>,
+        example = json!(1500),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub search_cutoff_ms: Setting<u64>,
 
-    /// Rules for associating locales (languages) with specific attributes.
-    /// This enables language-specific tokenization for multilingual content,
-    /// improving search quality for non-English text.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsLocalizedAttributes>)]
-    #[schema(value_type = Option<Vec<LocalizedAttributesRuleView>>, example = json!([{"locales": ["jpn"], "attributePatterns": ["*_ja"]}]))]
+    /// Locales and attribute patterns for [language-specific tokenization](https://www.meilisearch.com/docs/learn/resources/language). Affects searchable, filterable, and sortable attributes.
+    #[request(
+        error = DeserrJsonError<InvalidSettingsLocalizedAttributes>,
+        schema_type = Option<Vec<LocalizedAttributesRuleView>>,
+        schema_default = json!([]),
+        example = json!([{"locales": ["jpn"], "attributePatterns": ["*_ja"]}]),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub localized_attributes: Setting<Vec<LocalizedAttributesRuleView>>,
 
-    /// When `true`, enables facet search which allows users to search within
-    /// facet values. When `false`, only the first `maxValuesPerFacet` values
-    /// are returned. Defaults to `true`.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsFacetSearch>)]
-    #[schema(value_type = Option<bool>, example = json!(true))]
+    /// When true, [facet search](https://www.meilisearch.com/docs/learn/filtering_and_sorting/search_with_facet_filters) is enabled. When false, the facet-search endpoint is disabled.
+    #[request(
+        error = DeserrJsonError<InvalidSettingsFacetSearch>,
+        schema_type = Option<bool>,
+        schema_default = true,
+        example = json!(true),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub facet_search: Setting<bool>,
 
-    /// Controls prefix search behavior. `indexingTime` enables prefix search
-    /// by building a prefix database at indexing time. `disabled` turns off
-    /// prefix search for faster indexing. Defaults to `indexingTime`.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsPrefixSearch>)]
-    #[schema(value_type = Option<PrefixSearchSettings>, example = json!("Hemlo"))]
+    /// When to compute prefix matches: `indexingTime` or `disabled`. `disabled` speeds up indexing but reduces relevancy.
+    #[request(
+        error = DeserrJsonError<InvalidSettingsPrefixSearch>,
+        schema_type = Option<PrefixSearchSettings>,
+        schema_default = json!("indexingTime"),
+        example = json!(PrefixSearchSettings::IndexingTime),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub prefix_search: Setting<PrefixSearchSettings>,
 
-    /// Chat settings for AI-powered search. Configure the index description,
-    /// document template for rendering, and search parameters used when the
-    /// LLM queries this index.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsIndexChat>)]
-    #[schema(value_type = Option<ChatSettings>)]
+    /// [Chat (conversation)](https://www.meilisearch.com/docs/learn/chat/getting_started_with_chat) settings: index description, document template, and search parameters used when the LLM queries this index.
+    #[request(
+        error = DeserrJsonError<InvalidSettingsIndexChat>,
+        schema_type = Option<ChatSettings>,
+        schema_default = json!({}),
+        example = json!({ "description": "A comprehensive movie database", "documentTemplateMaxBytes": 400, "searchParameters": { "limit": 20 } }),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
     pub chat: Setting<ChatSettings>,
 
-    /// Backend storage for vector embeddings. `memory` stores vectors in
-    /// memory for fastest performance. `database` stores vectors on disk to
-    /// reduce memory usage at the cost of speed.
-    #[serde(default, skip_serializing_if = "Setting::is_not_set")]
-    #[deserr(default, error = DeserrJsonError<InvalidSettingsVectorStore>)]
-    #[schema(value_type = Option<VectorStoreBackend>)]
-    pub vector_store: Setting<VectorStoreBackend>,
-
-    #[serde(skip)]
-    #[deserr(skip)]
+    #[request(skip)]
     pub _kind: PhantomData<T>,
 }
 
@@ -421,16 +460,20 @@ pub fn hide_secret(secret: &mut String, secret_offset: usize) {
     match secret.len().checked_sub(secret_offset) {
         None => (),
         Some(x) if x < 10 => {
-            secret.replace_range(secret_offset.., "XXX...");
+            let offset = secret.ceil_char_boundary(secret_offset);
+            secret.replace_range(offset.., "XXX...");
         }
         Some(x) if x < 20 => {
-            secret.replace_range((secret_offset + 2).., "XXXX...");
+            let offset = secret.ceil_char_boundary(secret_offset + 2);
+            secret.replace_range(offset.., "XXXX...");
         }
         Some(x) if x < 30 => {
-            secret.replace_range((secret_offset + 3).., "XXXXX...");
+            let offset = secret.ceil_char_boundary(secret_offset + 3);
+            secret.replace_range(offset.., "XXXXX...");
         }
         Some(_x) => {
-            secret.replace_range((secret_offset + 5).., "XXXXXX...");
+            let offset = secret.ceil_char_boundary(secret_offset + 5);
+            secret.replace_range(offset.., "XXXXXX...");
         }
     }
 }
@@ -441,6 +484,7 @@ impl Settings<Checked> {
             displayed_attributes: Setting::Reset.into(),
             searchable_attributes: Setting::Reset.into(),
             filterable_attributes: Setting::Reset,
+            foreign_keys: Setting::Reset,
             sortable_attributes: Setting::Reset,
             ranking_rules: Setting::Reset,
             stop_words: Setting::Reset,
@@ -459,7 +503,6 @@ impl Settings<Checked> {
             facet_search: Setting::Reset,
             prefix_search: Setting::Reset,
             chat: Setting::Reset,
-            vector_store: Setting::Reset,
             _kind: PhantomData,
         }
     }
@@ -469,6 +512,7 @@ impl Settings<Checked> {
             displayed_attributes,
             searchable_attributes,
             filterable_attributes,
+            foreign_keys,
             sortable_attributes,
             ranking_rules,
             stop_words,
@@ -483,11 +527,10 @@ impl Settings<Checked> {
             pagination,
             embedders,
             search_cutoff_ms,
-            localized_attributes: localized_attributes_rules,
+            localized_attributes,
             facet_search,
             prefix_search,
             chat,
-            vector_store,
             _kind,
         } = self;
 
@@ -496,6 +539,7 @@ impl Settings<Checked> {
             searchable_attributes,
             filterable_attributes,
             sortable_attributes,
+            foreign_keys,
             ranking_rules,
             stop_words,
             non_separator_tokens,
@@ -509,10 +553,9 @@ impl Settings<Checked> {
             pagination,
             embedders,
             search_cutoff_ms,
-            localized_attributes: localized_attributes_rules,
+            localized_attributes,
             facet_search,
             prefix_search,
-            vector_store,
             chat,
             _kind: PhantomData,
         }
@@ -547,6 +590,7 @@ impl Settings<Unchecked> {
             displayed_attributes: displayed_attributes.into(),
             searchable_attributes: searchable_attributes.into(),
             filterable_attributes: self.filterable_attributes,
+            foreign_keys: self.foreign_keys,
             sortable_attributes: self.sortable_attributes,
             ranking_rules: self.ranking_rules,
             stop_words: self.stop_words,
@@ -565,13 +609,31 @@ impl Settings<Unchecked> {
             facet_search: self.facet_search,
             prefix_search: self.prefix_search,
             chat: self.chat,
-            vector_store: self.vector_store,
             _kind: PhantomData,
         }
     }
 
     pub fn validate(self) -> Result<Self, milli::Error> {
-        self.validate_embedding_settings()
+        self.validate_ranking_rules_settings()?.validate_embedding_settings()
+    }
+
+    fn validate_ranking_rules_settings(self) -> Result<Self, milli::Error> {
+        let Setting::Set(ranking_rules) = self.ranking_rules.as_ref() else { return Ok(self) };
+
+        let mut attribute = false;
+        let mut attribute_rank_or_position = false;
+
+        for rule in ranking_rules {
+            attribute |= matches!(rule, RankingRuleView::Attribute);
+            attribute_rank_or_position |=
+                matches!(rule, RankingRuleView::AttributeRank | RankingRuleView::WordPosition);
+        }
+
+        if attribute && attribute_rank_or_position {
+            return Err(milli::Error::UserError(milli::UserError::MixedAttributeRankingRulesUsage));
+        }
+
+        Ok(self)
     }
 
     fn validate_embedding_settings(mut self) -> Result<Self, milli::Error> {
@@ -608,6 +670,7 @@ impl Settings<Unchecked> {
                 .sortable_attributes
                 .clone()
                 .or(self.sortable_attributes.clone()),
+            foreign_keys: other.foreign_keys.clone().or(self.foreign_keys.clone()),
             ranking_rules: other.ranking_rules.clone().or(self.ranking_rules.clone()),
             stop_words: other.stop_words.clone().or(self.stop_words.clone()),
             non_separator_tokens: other
@@ -646,7 +709,6 @@ impl Settings<Unchecked> {
             facet_search: other.facet_search.or(self.facet_search),
             prefix_search: other.prefix_search.or(self.prefix_search),
             chat: other.chat.clone().or(self.chat.clone()),
-            vector_store: other.vector_store.or(self.vector_store),
             _kind: PhantomData,
         }
     }
@@ -669,6 +731,7 @@ pub fn apply_settings_to_builder(
         searchable_attributes,
         filterable_attributes,
         sortable_attributes,
+        foreign_keys,
         ranking_rules,
         stop_words,
         non_separator_tokens,
@@ -686,7 +749,6 @@ pub fn apply_settings_to_builder(
         facet_search,
         prefix_search,
         chat,
-        vector_store,
         _kind,
     } = settings;
 
@@ -713,6 +775,12 @@ pub fn apply_settings_to_builder(
     match sortable_attributes {
         Setting::Set(ref fields) => builder.set_sortable_fields(fields.iter().cloned().collect()),
         Setting::Reset => builder.reset_sortable_fields(),
+        Setting::NotSet => (),
+    }
+
+    match foreign_keys {
+        Setting::Set(ref keys) => builder.set_foreign_keys(keys.clone().into_iter().collect()),
+        Setting::Reset => builder.reset_foreign_keys(),
         Setting::NotSet => (),
     }
 
@@ -904,12 +972,6 @@ pub fn apply_settings_to_builder(
         Setting::Reset => builder.reset_chat(),
         Setting::NotSet => (),
     }
-
-    match vector_store {
-        Setting::Set(vector_store) => builder.set_vector_store(*vector_store),
-        Setting::Reset => builder.reset_vector_store(),
-        Setting::NotSet => (),
-    }
 }
 
 pub enum SecretPolicy {
@@ -932,6 +994,8 @@ pub fn settings(
     let filterable_attributes = index.filterable_attributes_rules(rtxn)?.into_iter().collect();
 
     let sortable_attributes = index.sortable_fields(rtxn)?.into_iter().collect();
+
+    let foreign_keys = index.foreign_keys(rtxn)?.into_iter().collect();
 
     let criteria = index.criteria(rtxn)?;
 
@@ -1008,8 +1072,6 @@ pub fn settings(
         })
         .collect();
 
-    let vector_store = index.get_vector_store(rtxn)?;
-
     let embedders = Setting::Set(embedders);
     let search_cutoff_ms = index.search_cutoff(rtxn)?;
     let localized_attributes_rules = index.localized_attributes_rules(rtxn)?;
@@ -1030,6 +1092,7 @@ pub fn settings(
         .into(),
         filterable_attributes: Setting::Set(filterable_attributes),
         sortable_attributes: Setting::Set(sortable_attributes),
+        foreign_keys: Setting::Set(foreign_keys),
         ranking_rules: Setting::Set(criteria.iter().map(|c| c.clone().into()).collect()),
         stop_words: Setting::Set(stop_words),
         non_separator_tokens: Setting::Set(non_separator_tokens),
@@ -1056,10 +1119,6 @@ pub fn settings(
         facet_search: Setting::Set(facet_search),
         prefix_search: Setting::Set(prefix_search.unwrap_or_default()),
         chat: Setting::Set(chat),
-        vector_store: match vector_store {
-            Some(vector_store) => Setting::Set(vector_store),
-            None => Setting::Reset,
-        },
         _kind: PhantomData,
     };
 
@@ -1070,20 +1129,34 @@ pub fn settings(
     Ok(settings)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserr, ToSchema)]
-#[deserr(try_from(&String) = FromStr::from_str -> CriterionError)]
+/// A single ranking rule.
+///
+/// Accepts one of the built-in rules (`words`, `typo`, `proximity`,
+/// `attribute`, `attributeRank`, `wordPosition`, `sort`, `exactness`) or a sort
+/// rule of the form `attribute:asc` or `attribute:desc`.
+#[routes::request(
+    // no `setting` because we manually implement De/Serialize for some reason
+    no_error, try_from(&String) = FromStr::from_str -> CriterionError)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RankingRuleView {
     /// Sorted by decreasing number of matched query terms.
-    /// Query words at the front of an attribute is considered better than if
-    /// it was at the back.
     Words,
     /// Sorted by increasing number of typos.
     Typo,
     /// Sorted by increasing distance between matched query terms.
     Proximity,
-    /// Documents with quey words contained in more important
-    /// attributes are considered better.
+    /// Documents with query words contained in more important
+    /// attributes and at a closer-to-the-front position in it
+    /// are considered better.
     Attribute,
+    /// Documents with query words contained in more important
+    /// attributes are considered better. Position of the
+    /// query words in an attribute is not considered.
+    AttributeRank,
+    /// Documents with query words that are closer to the front
+    /// of an attribute are considered better. Attribute rank
+    /// is not considered.
+    WordPosition,
     /// Dynamically sort at query time the documents. None, one or multiple
     /// Asc/Desc sortable attributes can be used in place of this criterion at
     /// query time.
@@ -1095,6 +1168,7 @@ pub enum RankingRuleView {
     /// Sorted by the decreasing value of the field specified.
     Desc(String),
 }
+
 impl Serialize for RankingRuleView {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -1103,6 +1177,7 @@ impl Serialize for RankingRuleView {
         serializer.serialize_str(&format!("{}", Criterion::from(self.clone())))
     }
 }
+
 impl<'de> Deserialize<'de> for RankingRuleView {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -1146,6 +1221,8 @@ impl From<Criterion> for RankingRuleView {
             Criterion::Typo => RankingRuleView::Typo,
             Criterion::Proximity => RankingRuleView::Proximity,
             Criterion::Attribute => RankingRuleView::Attribute,
+            Criterion::AttributeRank => RankingRuleView::AttributeRank,
+            Criterion::WordPosition => RankingRuleView::WordPosition,
             Criterion::Sort => RankingRuleView::Sort,
             Criterion::Exactness => RankingRuleView::Exactness,
             Criterion::Asc(x) => RankingRuleView::Asc(x),
@@ -1160,6 +1237,8 @@ impl From<RankingRuleView> for Criterion {
             RankingRuleView::Typo => Criterion::Typo,
             RankingRuleView::Proximity => Criterion::Proximity,
             RankingRuleView::Attribute => Criterion::Attribute,
+            RankingRuleView::AttributeRank => Criterion::AttributeRank,
+            RankingRuleView::WordPosition => Criterion::WordPosition,
             RankingRuleView::Sort => Criterion::Sort,
             RankingRuleView::Exactness => Criterion::Exactness,
             RankingRuleView::Asc(x) => Criterion::Asc(x),
@@ -1168,9 +1247,8 @@ impl From<RankingRuleView> for Criterion {
     }
 }
 
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Deserr, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-#[deserr(error = DeserrJsonError<InvalidSettingsProximityPrecision>, rename_all = camelCase, deny_unknown_fields)]
+#[routes::request(setting, override_error = DeserrJsonError<InvalidSettingsProximityPrecision>)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProximityPrecisionView {
     #[default]
     ByWord,
@@ -1235,10 +1313,8 @@ impl std::ops::Deref for WildcardSetting {
     }
 }
 
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Deserr, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-#[schema(rename_all = "camelCase")]
-#[deserr(error = DeserrJsonError<InvalidSettingsPrefixSearch>, rename_all = camelCase, deny_unknown_fields)]
+#[routes::request(setting, override_error = DeserrJsonError<InvalidSettingsPrefixSearch>)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrefixSearchSettings {
     #[default]
     IndexingTime,
@@ -1274,6 +1350,7 @@ pub(crate) mod test {
             searchable_attributes: Setting::Set(vec![String::from("hello")]).into(),
             filterable_attributes: Setting::NotSet,
             sortable_attributes: Setting::NotSet,
+            foreign_keys: Setting::NotSet,
             ranking_rules: Setting::NotSet,
             stop_words: Setting::NotSet,
             non_separator_tokens: Setting::NotSet,
@@ -1291,7 +1368,6 @@ pub(crate) mod test {
             facet_search: Setting::NotSet,
             prefix_search: Setting::NotSet,
             chat: Setting::NotSet,
-            vector_store: Setting::NotSet,
             _kind: PhantomData::<Unchecked>,
         };
 
@@ -1307,6 +1383,7 @@ pub(crate) mod test {
                 .into(),
             filterable_attributes: Setting::NotSet,
             sortable_attributes: Setting::NotSet,
+            foreign_keys: Setting::NotSet,
             ranking_rules: Setting::NotSet,
             stop_words: Setting::NotSet,
             non_separator_tokens: Setting::NotSet,
@@ -1324,7 +1401,6 @@ pub(crate) mod test {
             facet_search: Setting::NotSet,
             prefix_search: Setting::NotSet,
             chat: Setting::NotSet,
-            vector_store: Setting::NotSet,
 
             _kind: PhantomData::<Unchecked>,
         };
@@ -1332,5 +1408,20 @@ pub(crate) mod test {
         let checked = settings.check();
         assert_eq!(checked.displayed_attributes, Setting::Reset.into());
         assert_eq!(checked.searchable_attributes, Setting::Reset.into());
+    }
+
+    #[test]
+    fn test_hide_secret() {
+        let mut secret = String::from("123456789");
+        hide_secret(&mut secret, 0);
+        assert_eq!(secret, "XXX...");
+        let mut secret = String::from("123456789012345678901234567890");
+        hide_secret(&mut secret, 0);
+        assert_eq!(secret, "12345XXXXXX...");
+
+        // related to https://linear.app/meilisearch/issue/SP-1771
+        let mut secret = String::from("ひらがな6789012345678901234567890");
+        hide_secret(&mut secret, 0);
+        assert_eq!(secret, "ひらXXXXXX...");
     }
 }

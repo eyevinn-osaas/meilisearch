@@ -1,23 +1,43 @@
+use std::fmt;
+
 use deserr::Deserr;
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use crate::is_faceted_by;
 
-/// A collection of patterns used to match attribute names. Patterns can
-/// include wildcards (`*`) for flexible matching. For example, `title`
-/// matches exactly, `overview_*` matches any attribute starting with
-/// `overview_`, and `*_date` matches any attribute ending with `_date`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+// Note about the ToSchema macro: As it doesn't support the
+// `transparent` repr we have to implement it ourselves.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(transparent)]
 #[serde(transparent)]
 pub struct AttributePatterns {
-    /// An array of attribute name patterns. Each pattern can be an exact
-    /// attribute name, or include wildcards (`*`) at the start, end, or
-    /// both. Examples: `["title", "description_*", "*_date", "*content*"]`.
-    #[schema(value_type = Vec<String>, example = json!(["title", "overview_*", "release_date"]))]
     pub patterns: Vec<String>,
 }
+
+impl utoipa::ToSchema for AttributePatterns {
+    fn name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("AttributePatterns")
+    }
+}
+impl utoipa::PartialSchema for AttributePatterns {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        utoipa::openapi::ArrayBuilder::new()
+            .items(utoipa::openapi::schema::Object::with_type(
+                utoipa::openapi::schema::Type::String,
+            ))
+            .description(Some(
+                "A collection of patterns used to match attribute names. Patterns can \
+                include wildcards (`*`) for flexible matching. For example, `title` \
+                matches exactly, `overview_*` matches any attribute starting with \
+                `overview_`, and `*_date` matches any attribute ending with `_date`.",
+            ))
+            .examples(std::iter::once(r#"["*", "title", "description_*", "*_date", "*content*"]"#))
+            .into()
+    }
+}
+
+// manual impl: transparent + manual deserr impl
+impl routes::RequestBody for AttributePatterns {}
 
 impl<E: deserr::DeserializeError> Deserr<E> for AttributePatterns {
     fn deserialize_from_value<V: deserr::IntoValue>(
@@ -43,10 +63,33 @@ impl AttributePatterns {
             match match_pattern(pattern, str) {
                 PatternMatch::Match => return PatternMatch::Match,
                 PatternMatch::Parent => pattern_match = PatternMatch::Parent,
-                PatternMatch::NoMatch => {}
+                PatternMatch::NoMatch => (),
             }
         }
         pattern_match
+    }
+
+    pub fn intersect_patterns(&self, other: &str) -> bool {
+        for pattern in &self.patterns {
+            match match_pattern(other, pattern) {
+                PatternMatch::Match | PatternMatch::Parent => return true,
+                PatternMatch::NoMatch => match match_pattern(pattern, other) {
+                    PatternMatch::Match | PatternMatch::Parent => return true,
+                    PatternMatch::NoMatch => (),
+                },
+            }
+        }
+        false
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+}
+
+impl fmt::Debug for AttributePatterns {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.patterns.iter()).finish()
     }
 }
 
@@ -112,6 +155,31 @@ pub fn match_field_legacy(pattern: &str, field: &str) -> PatternMatch {
         // If the field does not match the pattern and is not a parent of a nested field that matches the pattern, return NoMatch
         PatternMatch::NoMatch
     }
+}
+
+/// Match a field against a set of patterns using the legacy behavior.
+///
+/// A field matches a set of patterns if it is a parent of one of the patterns or if it matches one of the patterns.
+///
+/// # Arguments
+///
+/// * `patterns` - The set of patterns to match against.
+/// * `field` - The field to match against the patterns.
+pub fn field_match_any_patterns_legacy<I, P>(patterns: I, field: &str) -> PatternMatch
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<str>,
+{
+    let mut selection = PatternMatch::NoMatch;
+    for pattern in patterns {
+        match match_field_legacy(pattern.as_ref(), field) {
+            PatternMatch::Match => return PatternMatch::Match,
+            PatternMatch::Parent => selection = PatternMatch::Parent,
+            PatternMatch::NoMatch => (),
+        }
+    }
+
+    selection
 }
 
 /// Match a field against a distinct field.

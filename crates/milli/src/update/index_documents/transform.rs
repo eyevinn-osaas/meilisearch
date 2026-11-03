@@ -33,7 +33,9 @@ use crate::update::{AvailableIds, UpdateIndexingStep};
 use crate::vector::parsed_vectors::{ExplicitVectors, VectorOrArrayOfVectors};
 use crate::vector::settings::{RemoveFragments, WriteBackToDocuments};
 use crate::vector::VectorStore;
-use crate::{FieldDistribution, FieldId, FieldIdMapMissingEntry, Index, Result};
+use crate::{
+    FieldDistribution, FieldId, FieldIdMapMissingEntry, Index, MustStopProcessing, Result,
+};
 
 pub struct TransformOutput {
     pub primary_key: String,
@@ -55,6 +57,7 @@ pub struct Transform<'a, 'i> {
     fields_ids_map: FieldIdMapWithMetadata,
 
     indexer_settings: &'a IndexerConfig,
+    embedder_ip_policy: &'a http_client::policy::IpPolicy,
     pub index_documents_method: IndexDocumentsMethod,
     available_documents_ids: AvailableIds,
 
@@ -108,6 +111,7 @@ impl<'a, 'i> Transform<'a, 'i> {
         index: &'i Index,
         indexer_settings: &'a IndexerConfig,
         index_documents_method: IndexDocumentsMethod,
+        embedder_ip_policy: &'a http_client::policy::IpPolicy,
         _autogenerate_docids: bool,
     ) -> Result<Self> {
         use IndexDocumentsMethod::{ReplaceDocuments, UpdateDocuments};
@@ -157,21 +161,21 @@ impl<'a, 'i> Transform<'a, 'i> {
             new_documents_ids: RoaringBitmap::new(),
             new_external_documents_ids_builder: FxHashMap::default(),
             documents_count: 0,
+            embedder_ip_policy,
         })
     }
 
     #[tracing::instrument(level = "trace", skip_all, target = "indexing::documents")]
-    pub fn read_documents<R, FP, FA>(
+    pub fn read_documents<R, FP>(
         &mut self,
         reader: EnrichedDocumentsBatchReader<R>,
         wtxn: &mut heed::RwTxn<'_>,
         progress_callback: FP,
-        should_abort: FA,
+        should_abort: &MustStopProcessing,
     ) -> Result<usize>
     where
         R: Read + Seek,
         FP: Fn(UpdateIndexingStep) + Sync,
-        FA: Fn() -> bool + Sync,
     {
         let (mut cursor, fields_index) = reader.into_cursor_and_fields_index();
         let external_documents_ids = self.index.external_documents_ids();
@@ -190,7 +194,7 @@ impl<'a, 'i> Transform<'a, 'i> {
         while let Some(enriched_document) = cursor.next_enriched_document()? {
             let EnrichedDocument { document, document_id } = enriched_document;
 
-            if should_abort() {
+            if should_abort.get() {
                 return Err(Error::InternalError(InternalError::AbortedIndexation));
             }
 
@@ -221,7 +225,7 @@ impl<'a, 'i> Transform<'a, 'i> {
             // Insertion in a obkv need to be done with keys ordered. For now they are ordered
             // according to the document addition key order, so we sort it according to the
             // fieldids map keys order.
-            field_buffer_cache.sort_unstable_by(|(f1, _), (f2, _)| f1.cmp(f2));
+            field_buffer_cache.sort_unstable_by_key(|(f1, _)| *f1);
 
             // Build the new obkv document.
             let mut writer = KvWriter::new(&mut obkv_buffer);
@@ -623,7 +627,8 @@ impl<'a, 'i> Transform<'a, 'i> {
             fst_new_external_documents_ids_builder.insert(key, value)
         })?;
 
-        let old_inner_settings = InnerIndexSettings::from_index(self.index, wtxn, None)?;
+        let old_inner_settings =
+            InnerIndexSettings::from_index(self.index, wtxn, self.embedder_ip_policy, None)?;
         let fields_ids_map = self.fields_ids_map;
         let primary_key_id = self.index.primary_key(wtxn)?.and_then(|name| fields_ids_map.id(name));
         let mut new_inner_settings = old_inner_settings.clone();
@@ -915,8 +920,8 @@ impl<'a, 'i> Transform<'a, 'i> {
                     &settings_diff,
                     injected_vectors,
                     old_vectors_fid,
-                    Some(&mut original_obkv_buffer).filter(|_| original_sorter.is_some()),
-                    Some(&mut flattened_obkv_buffer).filter(|_| flattened_sorter.is_some()),
+                    original_sorter.is_some().then_some(&mut original_obkv_buffer),
+                    flattened_sorter.is_some().then_some(&mut flattened_obkv_buffer),
                 )?;
 
                 if let Some(original_sorter) = original_sorter.as_mut() {
@@ -983,12 +988,6 @@ impl<'a, 'i> Transform<'a, 'i> {
             chunk_compression_level: self.indexer_settings.chunk_compression_level,
             max_memory: self.indexer_settings.max_memory,
             max_nb_chunks: self.indexer_settings.max_nb_chunks, // default value, may be chosen.
-            experimental_no_edition_2024_for_prefix_post_processing: self
-                .indexer_settings
-                .experimental_no_edition_2024_for_prefix_post_processing,
-            experimental_no_edition_2024_for_facet_post_processing: self
-                .indexer_settings
-                .experimental_no_edition_2024_for_facet_post_processing,
         };
 
         // Once we have written all the documents, we merge everything into a Reader.

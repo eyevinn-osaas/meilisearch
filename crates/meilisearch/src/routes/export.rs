@@ -6,7 +6,6 @@ use actix_web::web::{self, Data};
 use actix_web::{HttpRequest, HttpResponse};
 use byte_unit::Byte;
 use deserr::actix_web::AwebJson;
-use deserr::Deserr;
 use index_scheduler::IndexScheduler;
 use meilisearch_types::deserr::DeserrJsonError;
 use meilisearch_types::error::deserr_codes::*;
@@ -17,49 +16,36 @@ use meilisearch_types::tasks::{ExportIndexSettings as DbExportIndexSettings, Kin
 use serde::Serialize;
 use serde_json::Value;
 use tracing::debug;
-use utoipa::{OpenApi, ToSchema};
 
 use crate::analytics::Analytics;
 use crate::extractors::authentication::policies::ActionPolicy;
 use crate::extractors::authentication::GuardedData;
 use crate::routes::export_analytics::ExportAnalytics;
-use crate::routes::{get_task_id, is_dry_run, SummarizedTaskView};
-use crate::Opt;
+use crate::routes::SummarizedTaskView;
 
-#[derive(OpenApi)]
-#[openapi(
-    paths(export),
-    tags((
-        name = "Export",
-        description = "The `/export` route allows you to trigger an export process to a remote Meilisearch instance.",
-        external_docs(url = "https://www.meilisearch.com/docs/reference/api/export"),
-    )),
+#[routes::routes(
+    routes(
+        "" => post(export),
+    ),
+    tag = "Export",
 )]
 pub struct ExportApi;
 
-pub fn configure(cfg: &mut web::ServiceConfig) {
-    cfg.service(web::resource("").route(web::post().to(export)));
-}
-
 /// Export to a remote Meilisearch
 ///
-/// Triggers an export process to a remote Meilisearch instance. This allows you to send
-/// documents and settings from the current instance to another Meilisearch server.
-#[utoipa::path(
-    post,
-    path = "",
-    tag = "Export",
+/// Trigger an export that sends documents and settings from this instance to a remote Meilisearch server. Configure the remote URL and optional API key in the request body.
+#[routes::path(
     request_body = Export,
     security(("Bearer" = ["export", "*"])),
     responses(
-        (status = 202, description = "Export successfully enqueued", body = SummarizedTaskView, content_type = "application/json", example = json!(
+        (status = 202, description = "Export successfully enqueued.", body = SummarizedTaskView, content_type = "application/json", example = json!(
             {
                 "taskUid": 1,
                 "status": "enqueued",
                 "type": "export",
                 "enqueuedAt": "2021-08-11T09:25:53.000000Z"
             })),
-        (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "The Authorization header is missing. It must use the bearer authorization method.",
                 "code": "missing_authorization_header",
@@ -73,7 +59,6 @@ async fn export(
     index_scheduler: GuardedData<ActionPolicy<{ actions::EXPORT }>, Data<IndexScheduler>>,
     export: AwebJson<Export, DeserrJsonError>,
     req: HttpRequest,
-    opt: web::Data<Opt>,
     analytics: Data<Analytics>,
 ) -> Result<HttpResponse, ResponseError> {
     let export = export.into_inner();
@@ -102,43 +87,30 @@ async fn export(
         payload_size: payload_size.map(|ByteWithDeserr(bytes)| bytes),
         indexes,
     };
-    let uid = get_task_id(&req, &opt)?;
-    let dry_run = is_dry_run(&req, &opt)?;
     let task: SummarizedTaskView =
-        tokio::task::spawn_blocking(move || index_scheduler.register(task, uid, dry_run))
-            .await??
-            .into();
+        tokio::task::spawn_blocking(move || index_scheduler.register(task)).await??.into();
 
     analytics.publish(analytics_aggregate, &req);
 
+    // FIXME: This should be 202 Accepted, but changing would be breaking so we need to wait 2.0
     Ok(HttpResponse::Ok().json(task))
 }
 
 /// Request body for exporting data to a remote Meilisearch instance
-#[derive(Debug, Deserr, ToSchema, Serialize)]
-#[deserr(error = DeserrJsonError, rename_all = camelCase, deny_unknown_fields)]
-#[serde(rename_all = "camelCase")]
-#[schema(rename_all = "camelCase")]
+#[routes::request]
+#[derive(Debug)]
 pub struct Export {
     /// URL of the destination Meilisearch instance
-    #[schema(value_type = Option<String>, example = json!("https://ms-1234.heaven.meilisearch.com"))]
-    #[serde(default)]
-    #[deserr(default, error = DeserrJsonError<InvalidExportUrl>)]
+    #[request(default, error = DeserrJsonError<InvalidExportUrl>, example = json!("https://ms-1234.heaven.meilisearch.com"))]
     pub url: String,
     /// API key for authenticating with the destination instance
-    #[schema(value_type = Option<String>, example = json!("1234abcd"))]
-    #[serde(default)]
-    #[deserr(default, error = DeserrJsonError<InvalidExportApiKey>)]
+    #[request(default, error = DeserrJsonError<InvalidExportApiKey>, example = json!("1234abcd"))]
     pub api_key: Option<String>,
     /// Maximum payload size per request
-    #[schema(value_type = Option<String>, example = json!("24MiB"))]
-    #[serde(default)]
-    #[deserr(default, error = DeserrJsonError<InvalidExportPayloadSize>)]
+    #[request(default, error = DeserrJsonError<InvalidExportPayloadSize>, example = json!("24MiB"), schema_type = Option<String>)]
     pub payload_size: Option<ByteWithDeserr>,
     /// Index patterns to export with their settings
-    #[schema(value_type = Option<BTreeMap<String, ExportIndexSettings>>, example = json!({ "*": { "filter": null } }))]
-    #[deserr(default)]
-    #[serde(default)]
+    #[request(default, example = json!({ "*": { "filter": null } }), schema_type = Option<BTreeMap<String, ExportIndexSettings>>)]
     pub indexes: Option<BTreeMap<IndexUidPattern, ExportIndexSettings>>,
 }
 
@@ -178,19 +150,13 @@ where
 }
 
 /// Export settings for a specific index
-#[derive(Debug, Deserr, ToSchema, Serialize)]
-#[deserr(error = DeserrJsonError, rename_all = camelCase, deny_unknown_fields)]
-#[serde(rename_all = "camelCase")]
-#[schema(rename_all = "camelCase")]
+#[routes::request]
+#[derive(Debug)]
 pub struct ExportIndexSettings {
     /// Filter expression to select which documents to export
-    #[schema(value_type = Option<String>, example = json!("genres = action"))]
-    #[serde(default)]
-    #[deserr(default, error = DeserrJsonError<InvalidExportIndexFilter>)]
+    #[request(default, error = DeserrJsonError<InvalidExportIndexFilter>, schema_type = Option<String>, example = json!("genres = action"))]
     pub filter: Option<Value>,
     /// Whether to override settings on the destination index
-    #[schema(value_type = Option<bool>, example = json!(true))]
-    #[serde(default)]
-    #[deserr(default, error = DeserrJsonError<InvalidExportIndexOverrideSettings>)]
+    #[request(default, error = DeserrJsonError<InvalidExportIndexOverrideSettings>, schema_type = Option<bool>, example = json!(true))]
     pub override_settings: bool,
 }

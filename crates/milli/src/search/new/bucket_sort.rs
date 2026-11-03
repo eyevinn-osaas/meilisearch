@@ -39,7 +39,7 @@ pub fn bucket_sort<'ctx, Q: RankingRuleQueryTrait>(
     logger.ranking_rules(&ranking_rules);
     logger.initial_universe(universe);
 
-    let distinct_fid = distinct_fid(distinct, ctx.index, ctx.txn)?;
+    let distinct_fid = distinct_fid(distinct, ctx.index, ctx.txn, ctx.fields_ids_map)?;
 
     if universe.len() < from as u64 {
         return Ok(BucketSortOutput {
@@ -65,7 +65,7 @@ pub fn bucket_sort<'ctx, Q: RankingRuleQueryTrait>(
                 results.push(docid);
             }
 
-            let mut all_candidates = universe - excluded;
+            let mut all_candidates = universe - &excluded;
             all_candidates.extend(results.iter().copied());
             // drain the results of the skipped elements
             // this **must** be done **after** writing the entire results in `all_candidates` to ensure
@@ -203,7 +203,18 @@ pub fn bucket_sort<'ctx, Q: RankingRuleQueryTrait>(
 
                         if is_below_threshold {
                             all_candidates -= &bucket;
-                            all_candidates -= &ranking_rule_universes[cur_ranking_rule_index];
+                            for rru in
+                                ranking_rule_universes.iter().take(cur_ranking_rule_index + 1)
+                            {
+                                all_candidates -= rru;
+                            }
+
+                            return Ok(BucketSortOutput {
+                                scores: valid_scores,
+                                docids: valid_docids,
+                                all_candidates,
+                                degraded: true,
+                            });
                         } else {
                             maybe_add_to_results!(bucket);
                         }
@@ -276,7 +287,16 @@ pub fn bucket_sort<'ctx, Q: RankingRuleQueryTrait>(
         {
             if is_below_threshold {
                 all_candidates -= &next_bucket.candidates;
-                all_candidates -= &ranking_rule_universes[cur_ranking_rule_index];
+                for rru in ranking_rule_universes.iter().take(cur_ranking_rule_index + 1) {
+                    all_candidates -= rru;
+                }
+
+                return Ok(BucketSortOutput {
+                    scores: valid_scores,
+                    docids: valid_docids,
+                    all_candidates,
+                    degraded: false,
+                });
             } else {
                 maybe_add_to_results!(next_bucket.candidates);
             }

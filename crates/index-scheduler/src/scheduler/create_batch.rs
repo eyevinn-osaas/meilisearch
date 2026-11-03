@@ -2,11 +2,13 @@ use std::fmt;
 use std::io::ErrorKind;
 
 use meilisearch_types::heed::RoTxn;
+use meilisearch_types::index_uid::{AnyIndex, DsrIndex};
 use meilisearch_types::milli::update::{IndexDocumentsMethod, MissingDocumentPolicy};
 use meilisearch_types::settings::{Settings, Unchecked};
-use meilisearch_types::tasks::network::NetworkTopologyState;
+use meilisearch_types::tasks::network::{DbTaskNetwork, NetworkTopologyState, Origin};
 use meilisearch_types::tasks::{BatchStopReason, Kind, KindWithContent, Status, Task};
 use roaring::RoaringBitmap;
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::autobatcher::{self, BatchKind};
@@ -68,6 +70,14 @@ pub(crate) enum Batch {
     NetworkReady {
         task: Task,
     },
+    DsrUpdate {
+        rules: Vec<meilisearch_types::tasks::DsrUpdate>,
+        tasks: Vec<Task>,
+        must_create_index: bool,
+    },
+    DsrClear {
+        tasks: Vec<Task>,
+    },
 }
 
 #[derive(Debug)]
@@ -75,6 +85,7 @@ pub(crate) enum DocumentOperation {
     Replace { content_file: Uuid, on_missing_document: MissingDocumentPolicy },
     Update { content_file: Uuid, on_missing_document: MissingDocumentPolicy },
     Delete(Vec<String>),
+    DeleteByFilter { filter: Value },
 }
 
 /// A [batch](Batch) that combines multiple tasks operating on an index.
@@ -130,7 +141,9 @@ impl Batch {
             Batch::SnapshotCreation(tasks)
             | Batch::TaskDeletions(tasks)
             | Batch::UpgradeDatabase { tasks }
-            | Batch::IndexDeletion { tasks, .. } => {
+            | Batch::IndexDeletion { tasks, .. }
+            | Batch::DsrUpdate { tasks, .. }
+            | Batch::DsrClear { tasks } => {
                 RoaringBitmap::from_iter(tasks.iter().map(|task| task.uid))
             }
             Batch::IndexOperation { op, .. } => match op {
@@ -178,6 +191,7 @@ impl Batch {
             | IndexDeletion { index_uid, .. }
             | IndexCompaction { index_uid, .. } => Some(index_uid),
             NetworkIndexBatch { network_task: _, inner_batch } => inner_batch.index_uid(),
+            DsrUpdate { .. } | DsrClear { .. } => Some(DsrIndex::dsr_uid()),
         }
     }
 }
@@ -202,6 +216,8 @@ impl fmt::Display for Batch {
             Batch::UpgradeDatabase { .. } => f.write_str("UpgradeDatabase")?,
             Batch::NetworkIndexBatch { .. } => f.write_str("NetworkTopologyChange")?,
             Batch::NetworkReady { .. } => f.write_str("NetworkTopologyChange")?,
+            Batch::DsrUpdate { .. } => f.write_str("DsrUpdate")?,
+            Batch::DsrClear { .. } => f.write_str("DsrClear")?,
         };
         match index_uid {
             Some(name) => f.write_fmt(format_args!(" on {name:?} from tasks: {tasks:?}")),
@@ -272,8 +288,12 @@ impl IndexScheduler {
                 must_create_index,
             })),
             BatchKind::DocumentEdition { id } => {
-                let mut task =
-                    self.queue.tasks.get_task(rtxn, id)?.ok_or(Error::CorruptedTaskQueue)?;
+                let mut task = self.queue.tasks.get_task(rtxn, id)?.ok_or_else(|| {
+                    Error::CorruptedTaskQueue {
+                        file: file!(),
+                        message: format!("Task content not found for uid `{}` when creating next batch index for document edition", id),
+                    }
+                })?;
                 current_batch.processing(Some(&mut task));
                 match &task.kind {
                     KindWithContent::DocumentEdition { index_uid, .. } => {
@@ -301,7 +321,8 @@ impl IndexScheduler {
                             // we want to stop on the first document addition
                             Some(primary_key.clone())
                         }
-                        KindWithContent::DocumentDeletion { .. } => None,
+                        KindWithContent::DocumentDeletion { .. }
+                        | KindWithContent::DocumentDeletionByFilter { .. } => None,
                         _ => unreachable!(),
                     })
                     .flatten();
@@ -332,6 +353,11 @@ impl IndexScheduler {
                         },
                         KindWithContent::DocumentDeletion { ref documents_ids, .. } => {
                             operations.push(DocumentOperation::Delete(documents_ids.clone()));
+                        }
+                        KindWithContent::DocumentDeletionByFilter { ref filter_expr, .. } => {
+                            operations.push(DocumentOperation::DeleteByFilter {
+                                filter: filter_expr.clone(),
+                            });
                         }
                         _ => unreachable!(),
                     }
@@ -426,8 +452,12 @@ impl IndexScheduler {
                 }))
             }
             BatchKind::IndexCreation { id } => {
-                let mut task =
-                    self.queue.tasks.get_task(rtxn, id)?.ok_or(Error::CorruptedTaskQueue)?;
+                let mut task = self.queue.tasks.get_task(rtxn, id)?.ok_or_else(|| {
+                    Error::CorruptedTaskQueue {
+                        file: file!(),
+                        message: format!("Task content not found for uid `{}` when creating next batch index for index creation", id),
+                    }
+                })?;
                 current_batch.processing(Some(&mut task));
                 let (index_uid, primary_key) = match &task.kind {
                     KindWithContent::IndexCreation { index_uid, primary_key } => {
@@ -438,8 +468,12 @@ impl IndexScheduler {
                 Ok(Some(Batch::IndexCreation { index_uid, primary_key, task }))
             }
             BatchKind::IndexUpdate { id } => {
-                let mut task =
-                    self.queue.tasks.get_task(rtxn, id)?.ok_or(Error::CorruptedTaskQueue)?;
+                let mut task = self.queue.tasks.get_task(rtxn, id)?.ok_or_else(|| {
+                    Error::CorruptedTaskQueue {
+                        file: file!(),
+                        message: format!("Task content not found for uid `{}` when creating next batch index for index update", id),
+                    }
+                })?;
                 current_batch.processing(Some(&mut task));
                 let (primary_key, new_index_uid) = match &task.kind {
                     KindWithContent::IndexUpdate { primary_key, new_index_uid, .. } => {
@@ -459,10 +493,37 @@ impl IndexScheduler {
                 )?,
             })),
             BatchKind::IndexSwap { id } => {
-                let mut task =
-                    self.queue.tasks.get_task(rtxn, id)?.ok_or(Error::CorruptedTaskQueue)?;
+                let mut task = self.queue.tasks.get_task(rtxn, id)?.ok_or_else(|| {
+                    Error::CorruptedTaskQueue {
+                        file: file!(),
+                        message: format!("Task content not found for uid `{}` when creating next batch index for index swap", id),
+                    }
+                })?;
                 current_batch.processing(Some(&mut task));
                 Ok(Some(Batch::IndexSwap { task }))
+            }
+            BatchKind::DsrUpdate { rules } => {
+                let tasks = self.queue.get_existing_tasks_for_processing_batch(
+                    rtxn,
+                    current_batch,
+                    rules,
+                )?;
+
+                let rules: Vec<_> = tasks
+                    .iter()
+                    .map(|task| match &task.kind {
+                        KindWithContent::DsrUpdate(update) => update.clone(),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+
+                Ok(Some(Batch::DsrUpdate { rules, tasks, must_create_index }))
+            }
+            BatchKind::DsrClear { ids } => {
+                let tasks =
+                    self.queue.get_existing_tasks_for_processing_batch(rtxn, current_batch, ids)?;
+
+                Ok(Some(Batch::DsrClear { tasks }))
             }
         }
     }
@@ -493,8 +554,15 @@ impl IndexScheduler {
         // 0. we get the last task to cancel.
         let to_cancel = self.queue.tasks.get_kind(rtxn, Kind::TaskCancelation)? & enqueued;
         if let Some(task_id) = to_cancel.max() {
-            let mut task =
-                self.queue.tasks.get_task(rtxn, task_id)?.ok_or(Error::CorruptedTaskQueue)?;
+            let mut task = self.queue.tasks.get_task(rtxn, task_id)?.ok_or_else(|| {
+                Error::CorruptedTaskQueue {
+                    file: file!(),
+                    message: format!(
+                        "Task content not found for uid `{}` when getting the last task to cancel",
+                        task_id
+                    ),
+                }
+            })?;
             current_batch.processing(Some(&mut task));
             current_batch.reason(BatchStopReason::TaskCannotBeBatched {
                 kind: Kind::TaskCancelation,
@@ -557,8 +625,15 @@ impl IndexScheduler {
         // 4. we get the next task to compact
         let to_compact = self.queue.tasks.get_kind(rtxn, Kind::IndexCompaction)? & enqueued;
         if let Some(task_id) = to_compact.min() {
-            let mut task =
-                self.queue.tasks.get_task(rtxn, task_id)?.ok_or(Error::CorruptedTaskQueue)?;
+            let mut task = self.queue.tasks.get_task(rtxn, task_id)?.ok_or_else(|| {
+                Error::CorruptedTaskQueue {
+                    file: file!(),
+                    message: format!(
+                        "Task content not found for uid `{}` when getting the next compact task",
+                        task_id
+                    ),
+                }
+            })?;
             current_batch.processing(Some(&mut task));
             current_batch.reason(BatchStopReason::TaskCannotBeBatched {
                 kind: Kind::IndexCompaction,
@@ -593,8 +668,15 @@ impl IndexScheduler {
         // 7. we batch the dumps.
         let to_dump = self.queue.tasks.get_kind(rtxn, Kind::DumpCreation)? & enqueued;
         if let Some(to_dump) = to_dump.min() {
-            let mut task =
-                self.queue.tasks.get_task(rtxn, to_dump)?.ok_or(Error::CorruptedTaskQueue)?;
+            let mut task = self.queue.tasks.get_task(rtxn, to_dump)?.ok_or_else(|| {
+                Error::CorruptedTaskQueue {
+                    file: file!(),
+                    message: format!(
+                        "Task content not found for uid `{}` when getting the next dump task",
+                        to_dump
+                    ),
+                }
+            })?;
             current_batch.processing(Some(&mut task));
             current_batch.reason(BatchStopReason::TaskCannotBeBatched {
                 kind: Kind::DumpCreation,
@@ -641,7 +723,15 @@ impl IndexScheduler {
             let Some(task_id) = enqueued_it.next() else {
                 return Ok((None, current_batch));
             };
-            task = self.queue.tasks.get_task(rtxn, task_id)?.ok_or(Error::CorruptedTaskQueue)?;
+            task = self.queue.tasks.get_task(rtxn, task_id)?.ok_or_else(|| {
+                Error::CorruptedTaskQueue {
+                    file: file!(),
+                    message: format!(
+                        "Task content not found for uid `{}` when creating next batch unprioritized",
+                        task_id
+                    ),
+                }
+            })?;
 
             if skip_if(&task) {
                 continue;
@@ -665,10 +755,12 @@ impl IndexScheduler {
             };
         };
 
-        let index_already_exists = self.index_mapper.exists(rtxn, index_name)?;
+        let index_uid = AnyIndex::new(index_name);
+
+        let index_already_exists = self.index_mapper.exists(rtxn, index_uid)?;
         let mut primary_key = None;
         if index_already_exists {
-            let index = self.index_mapper.index(rtxn, index_name)?;
+            let index = self.index_mapper.index(rtxn, index_uid)?;
             let rtxn = index.read_txn()?;
             primary_key = index.primary_key(&rtxn)?.map(|pk| pk.to_string());
         }
@@ -691,11 +783,15 @@ impl IndexScheduler {
                 stop_reason = BatchStopReason::ReachedTaskLimit { task_limit: tasks_limit };
                 break;
             }
-            let task = self
-                .queue
-                .tasks
-                .get_task(rtxn, task_id)
-                .and_then(|task| task.ok_or(Error::CorruptedTaskQueue))?;
+            let task = self.queue.tasks.get_task(rtxn, task_id).and_then(|task| {
+                task.ok_or_else(|| Error::CorruptedTaskQueue {
+                    file: file!(),
+                    message: format!(
+                        "Task content not found for uid `{}` when creating next batch unprioritized",
+                        task_id
+                    ),
+                })
+            })?;
 
             if skip_if(&task) {
                 continue;
@@ -823,11 +919,12 @@ impl IndexScheduler {
                             return true;
                         }
 
-                        // 1. skip tasks without version
-                        let Some(task_version) =
-                            task.network.as_ref().map(|network| network.network_version())
-                        else {
-                            return true;
+                        // 1. skip tasks without version and non-import tasks
+                        let task_version = match task.network.as_ref() {
+                            Some(task_network @ DbTaskNetwork::Import { .. }) => {
+                                task_network.network_version()
+                            }
+                            _ => return true,
                         };
 
                         // 2. skip tasks with a version different from the network task version
@@ -849,7 +946,45 @@ impl IndexScheduler {
 
                 Ok(batch)
             }
-            NetworkTopologyState::ExportingDocuments | NetworkTopologyState::Finished => {
+            NetworkTopologyState::WaitingForOthers => {
+                let Some(task_network) = &task.network else {
+                    tracing::error!("network topology change task has no network");
+                    return Err(Error::CorruptedTaskQueue {
+                        file: file!(),
+                        message: "Network topology change task has no network".to_string(),
+                    });
+                };
+
+                let origin;
+                let origin = match task_network.origin() {
+                    Some(origin) => origin,
+                    None => {
+                        let myself = network_topology_change
+                            .name_for_import()
+                            .expect("origin is not the leader");
+                        origin = Origin {
+                            remote_name: myself.to_string(),
+                            task_uid: task.uid,
+                            network_version: task_network.network_version(),
+                        };
+                        &origin
+                    }
+                };
+                if let Some((remotes, in_name)) =
+                    network_topology_change.finished_import_to_notify()
+                {
+                    self.notify_import_finished(remotes, in_name.to_owned(), origin)?;
+                }
+
+                Ok(if network_topology_change.remotes_import_state().all_finished() {
+                    Some((Batch::NetworkReady { task }, current_batch))
+                } else {
+                    None
+                })
+            }
+            NetworkTopologyState::ExportingDocuments
+            | NetworkTopologyState::DeletingDocuments
+            | NetworkTopologyState::Finished => {
                 Ok(Some((Batch::NetworkReady { task }, current_batch)))
             }
         }

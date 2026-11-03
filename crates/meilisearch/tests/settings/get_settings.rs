@@ -46,7 +46,7 @@ macro_rules! test_setting_routes {
                         .chars()
                         .map(|c| if c == '_' { '-' } else { c })
                         .collect::<String>());
-                    let (response, code) = server.service.delete(url).await;
+                    let (response, code) = server.service.delete(url, Default::default()).await;
                     assert_eq!(code, 202, "{response}");
                     let (response, code) = server.service.get(format!("/indixes/{index_name}")).await;
                     assert_eq!(code, 404, "{response}");
@@ -132,7 +132,7 @@ test_setting_routes!(
     {
         setting: ranking_rules,
         update_verb: put,
-        default_value: ["words", "typo", "proximity", "attribute", "sort", "exactness"]
+        default_value: ["words", "typo", "proximity", "attributeRank", "sort", "wordPosition", "exactness"]
     },
     {
         setting: synonyms,
@@ -195,9 +195,9 @@ test_setting_routes!(
         }
     },
     {
-      setting: vector_store,
-      update_verb: patch,
-      default_value: "experimental"
+        setting: foreign_keys,
+        update_verb: put,
+        default_value: []
     },
 );
 
@@ -226,7 +226,7 @@ async fn get_settings() {
     assert_eq!(settings["distinctAttribute"], json!(null));
     assert_eq!(
         settings["rankingRules"],
-        json!(["words", "typo", "proximity", "attribute", "sort", "exactness"])
+        json!(["words", "typo", "proximity", "attributeRank", "sort", "wordPosition", "exactness"])
     );
     assert_eq!(settings["stopWords"], json!([]));
     assert_eq!(settings["nonSeparatorTokens"], json!([]));
@@ -322,8 +322,9 @@ async fn secrets_are_hidden_in_settings() {
         "words",
         "typo",
         "proximity",
-        "attribute",
+        "attributeRank",
         "sort",
+        "wordPosition",
         "exactness"
       ],
       "stopWords": [],

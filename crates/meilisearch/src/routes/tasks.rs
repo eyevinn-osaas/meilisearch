@@ -1,10 +1,13 @@
+pub mod compact;
+
 use std::io::ErrorKind;
 
 use actix_web::web::Data;
-use actix_web::{web, HttpRequest, HttpResponse};
+use actix_web::{web, HttpRequest, HttpResponse, Responder};
+use actix_web_lab::sse::{self, Event, Sse};
 use deserr::actix_web::AwebQueryParameter;
 use deserr::Deserr;
-use index_scheduler::{IndexScheduler, Query, TaskId};
+use index_scheduler::{IndexScheduler, ModifiedTasks, Query, TaskId};
 use meilisearch_types::batches::BatchId;
 use meilisearch_types::deserr::query_params::Param;
 use meilisearch_types::deserr::DeserrQueryParamError;
@@ -19,54 +22,43 @@ use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
 use time::{Date, Duration, OffsetDateTime, Time};
 use tokio::io::AsyncReadExt;
+use tokio::runtime::Handle;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::task;
-use utoipa::{IntoParams, OpenApi, ToSchema};
+use utoipa::{IntoParams, ToSchema};
 
-use super::{get_task_id, is_dry_run, SummarizedTaskView, PAGINATION_DEFAULT_LIMIT};
+use super::{SummarizedTaskView, PAGINATION_DEFAULT_LIMIT};
+use crate::aggregate_methods;
 use crate::analytics::{Aggregate, AggregateMethod, Analytics};
 use crate::extractors::authentication::policies::*;
 use crate::extractors::authentication::GuardedData;
-use crate::extractors::sequential_extractor::SeqHandler;
-use crate::{aggregate_methods, Opt};
 
-#[derive(OpenApi)]
-#[openapi(
-    paths(get_tasks, delete_tasks, cancel_tasks, get_task),
-    tags((
-        name = "Tasks",
-        description = "The tasks route gives information about the progress of the [asynchronous operations](https://docs.meilisearch.com/learn/advanced/asynchronous_operations.html).",
-        external_docs(url = "https://www.meilisearch.com/docs/reference/api/tasks"),
-    )),
+#[routes::routes(
+    routes(
+        "" => [get(get_tasks), delete(delete_tasks)],
+        "/stream" => get(get_tasks_stream),
+        "/cancel" => post(cancel_tasks),
+        "/compact" => post(compact::compact_task_queue),
+        "/{task_id}" => get(get_task),
+        "/{task_id}/documents" => get(get_task_documents_file),
+    ),
+    tag = "Async task management",
 )]
 pub struct TaskApi;
-
-pub fn configure(cfg: &mut web::ServiceConfig) {
-    cfg.service(
-        web::resource("")
-            .route(web::get().to(SeqHandler(get_tasks)))
-            .route(web::delete().to(SeqHandler(delete_tasks))),
-    )
-    .service(web::resource("/cancel").route(web::post().to(SeqHandler(cancel_tasks))))
-    .service(web::resource("/{task_id}").route(web::get().to(SeqHandler(get_task))))
-    .service(
-        web::resource("/{task_id}/documents")
-            .route(web::get().to(SeqHandler(get_task_documents_file))),
-    );
-}
 
 #[derive(Debug, Deserr, IntoParams)]
 #[deserr(error = DeserrQueryParamError, rename_all = camelCase, deny_unknown_fields)]
 #[into_params(rename_all = "camelCase", parameter_in = Query)]
 pub struct TasksFilterQuery {
-    /// Maximum number of results to return.
+    /// Maximum number of batches to return.
     #[deserr(default = Param(PAGINATION_DEFAULT_LIMIT as u32), error = DeserrQueryParamError<InvalidTaskLimit>)]
     #[param(required = false, value_type = u32, example = 12, default = json!(PAGINATION_DEFAULT_LIMIT))]
     pub limit: Param<u32>,
-    /// Fetch the next set of results from the given uid.
+    /// `uid` of the first batch returned.
     #[deserr(default, error = DeserrQueryParamError<InvalidTaskFrom>)]
     #[param(required = false, value_type = Option<u32>, example = 12421)]
     pub from: Option<Param<TaskId>>,
-    /// The order you want to retrieve the objects.
+    /// If `true`, returns results in the reverse order, from oldest to most recent.
     #[deserr(default, error = DeserrQueryParamError<InvalidTaskReverse>)]
     #[param(required = false, value_type = Option<bool>, example = true)]
     pub reverse: Option<Param<bool>>,
@@ -76,7 +68,7 @@ pub struct TasksFilterQuery {
     /// It's possible to specify several batch uids by separating them with
     /// the `,` character.
     #[deserr(default, error = DeserrQueryParamError<InvalidBatchUids>)]
-    #[param(required = false, value_type = Option<u32>, example = 12421)]
+    #[param(required = false, value_type = Option<Vec<u32>>, example = json!([1, 2, 3]))]
     pub batch_uids: OptionStarOrList<BatchId>,
 
     /// Permits to filter tasks by their uid. By default, when the uids query
@@ -192,8 +184,8 @@ impl TaskDeletionOrCancelationQuery {
 #[deserr(error = DeserrQueryParamError, rename_all = camelCase, deny_unknown_fields)]
 #[into_params(rename_all = "camelCase", parameter_in = Query)]
 pub struct TaskDeletionOrCancelationQuery {
-    /// Permits to filter tasks by their uid. By default, when the `uids` query
-    /// parameter is not set, all task uids are returned. It's possible to
+    /// Permits to select tasks by their uid. When the `uids` query
+    /// parameter is set to `*`, all task uids included. It's possible to
     /// specify several uids by separating them with the `,` character.
     #[deserr(default, error = DeserrQueryParamError<InvalidTaskUids>)]
     #[param(required = false, value_type = Option<Vec<u32>>, example = json!([231, 423, 598]))]
@@ -342,15 +334,20 @@ impl<Method: AggregateMethod + 'static> Aggregate for TaskFilterAnalytics<Method
 
 /// Cancel tasks
 ///
-/// Cancel enqueued and/or processing [tasks](https://www.meilisearch.com/docs/learn/async/asynchronous_operations)
-#[utoipa::path(
-    post,
-    path = "/cancel",
-    tag = "Tasks",
+/// Cancel enqueued and/or processing [tasks](https://www.meilisearch.com/docs/learn/async/asynchronous_operations). You must provide at least one filter (e.g. `uids`, `indexUids`, `statuses`) to specify which tasks to cancel.
+///
+/// **Note:** Task cancellation is atomic — either all matched tasks are canceled or none are.
+///
+/// **Note:** Each filter parameter accepts `*` to match all values (e.g., `statuses=*`).
+///
+/// **Tip:** You can cancel `taskCancelation` type tasks as long as they are `enqueued` or `processing`,
+/// because cancellation tasks are processed in reverse order of enqueueing.
+#[routes::path(
     security(("Bearer" = ["tasks.cancel", "tasks.*", "*"])),
+    no_request_body,
     params(TaskDeletionOrCancelationQuery),
     responses(
-        (status = 200, description = "Task successfully enqueued", body = SummarizedTaskView, content_type = "application/json", example = json!(
+        (status = 200, description = "Task successfully enqueued.", body = SummarizedTaskView, content_type = "application/json", example = json!(
             {
                 "taskUid": 147,
                 "indexUid": null,
@@ -359,7 +356,7 @@ impl<Method: AggregateMethod + 'static> Aggregate for TaskFilterAnalytics<Method
                 "enqueuedAt": "2024-08-08T17:05:55.791772Z"
             }
         )),
-        (status = 400, description = "A filter is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 400, description = "A filter is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "Query parameters to filter the tasks to cancel are missing. Available query parameters are: `uids`, `indexUids`, `statuses`, `types`, `canceledBy`, `beforeEnqueuedAt`, `afterEnqueuedAt`, `beforeStartedAt`, `afterStartedAt`, `beforeFinishedAt`, `afterFinishedAt`.",
                 "code": "missing_task_filters",
@@ -367,20 +364,12 @@ impl<Method: AggregateMethod + 'static> Aggregate for TaskFilterAnalytics<Method
                 "link": "https://docs.meilisearch.com/errors#missing_task_filters"
             }
         )),
-        (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "The Authorization header is missing. It must use the bearer authorization method.",
                 "code": "missing_authorization_header",
                 "type": "auth",
                 "link": "https://docs.meilisearch.com/errors#missing_authorization_header"
-            }
-        )),
-        (status = 404, description = "The task uid does not exist", body = ResponseError, content_type = "application/json", example = json!(
-            {
-                "message": "Task :taskUid not found.",
-                "code": "task_not_found",
-                "type": "invalid_request",
-                "link": "https://docs.meilisearch.com/errors/#task_not_found"
             }
         ))
     )
@@ -389,7 +378,6 @@ async fn cancel_tasks(
     index_scheduler: GuardedData<ActionPolicy<{ actions::TASKS_CANCEL }>, Data<IndexScheduler>>,
     params: AwebQueryParameter<TaskDeletionOrCancelationQuery, DeserrQueryParamError>,
     req: HttpRequest,
-    opt: web::Data<Opt>,
     analytics: web::Data<Analytics>,
 ) -> Result<HttpResponse, ResponseError> {
     let params = params.into_inner();
@@ -424,27 +412,28 @@ async fn cancel_tasks(
     let task_cancelation =
         KindWithContent::TaskCancelation { query: format!("?{}", req.query_string()), tasks };
 
-    let uid = get_task_id(&req, &opt)?;
-    let dry_run = is_dry_run(&req, &opt)?;
-    let task =
-        task::spawn_blocking(move || index_scheduler.register(task_cancelation, uid, dry_run))
-            .await??;
+    let task = task::spawn_blocking(move || index_scheduler.register(task_cancelation)).await??;
     let task: SummarizedTaskView = task.into();
 
+    // FIXME: This should be 202 Accepted, but changing would be breaking so we need to wait 2.0
     Ok(HttpResponse::Ok().json(task))
 }
 
 /// Delete tasks
 ///
-/// Delete [tasks](https://docs.meilisearch.com/learn/advanced/asynchronous_operations.html) on filter
-#[utoipa::path(
-    delete,
-    path = "",
-    tag = "Tasks",
+/// Permanently delete [tasks](https://docs.meilisearch.com/learn/advanced/asynchronous_operations.html) matching the given filters. You must provide at least one filter (e.g. `uids`, `indexUids`, `statuses`) to specify which tasks to delete.
+///
+/// **Note:** Only finished tasks (`succeeded`, `failed`, or `canceled`) can be deleted.
+/// You cannot delete `enqueued` or `processing` tasks.
+///
+/// **Note:** Task deletion is atomic — either all matched tasks are deleted or none are.
+///
+/// **Note:** Each filter parameter accepts `*` to match all values (e.g., `statuses=*`).
+#[routes::path(
     security(("Bearer" = ["tasks.delete", "tasks.*", "*"])),
     params(TaskDeletionOrCancelationQuery),
     responses(
-        (status = 200, description = "Task successfully enqueued", body = SummarizedTaskView, content_type = "application/json", example = json!(
+        (status = 200, description = "Task successfully enqueued.", body = SummarizedTaskView, content_type = "application/json", example = json!(
             {
                 "taskUid": 147,
                 "indexUid": null,
@@ -453,7 +442,7 @@ async fn cancel_tasks(
                 "enqueuedAt": "2024-08-08T17:05:55.791772Z"
             }
         )),
-        (status = 400, description = "A filter is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 400, description = "A filter is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "Query parameters to filter the tasks to delete are missing. Available query parameters are: `uids`, `indexUids`, `statuses`, `types`, `canceledBy`, `beforeEnqueuedAt`, `afterEnqueuedAt`, `beforeStartedAt`, `afterStartedAt`, `beforeFinishedAt`, `afterFinishedAt`.",
                 "code": "missing_task_filters",
@@ -461,7 +450,7 @@ async fn cancel_tasks(
                 "link": "https://docs.meilisearch.com/errors#missing_task_filters"
             }
         )),
-        (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "The Authorization header is missing. It must use the bearer authorization method.",
                 "code": "missing_authorization_header",
@@ -469,7 +458,7 @@ async fn cancel_tasks(
                 "link": "https://docs.meilisearch.com/errors#missing_authorization_header"
             }
         )),
-        (status = 404, description = "The task uid does not exist", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 404, description = "The task uid does not exist.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "Task :taskUid not found.",
                 "code": "task_not_found",
@@ -483,7 +472,6 @@ async fn delete_tasks(
     index_scheduler: GuardedData<ActionPolicy<{ actions::TASKS_DELETE }>, Data<IndexScheduler>>,
     params: AwebQueryParameter<TaskDeletionOrCancelationQuery, DeserrQueryParamError>,
     req: HttpRequest,
-    opt: web::Data<Opt>,
     analytics: web::Data<Analytics>,
 ) -> Result<HttpResponse, ResponseError> {
     let params = params.into_inner();
@@ -518,12 +506,10 @@ async fn delete_tasks(
     let task_deletion =
         KindWithContent::TaskDeletion { query: format!("?{}", req.query_string()), tasks };
 
-    let uid = get_task_id(&req, &opt)?;
-    let dry_run = is_dry_run(&req, &opt)?;
-    let task = task::spawn_blocking(move || index_scheduler.register(task_deletion, uid, dry_run))
-        .await??;
+    let task = task::spawn_blocking(move || index_scheduler.register(task_deletion)).await??;
     let task: SummarizedTaskView = task.into();
 
+    // FIXME: This should be 202 Accepted, but changing would be breaking so we need to wait 2.0
     Ok(HttpResponse::Ok().json(task))
 }
 
@@ -538,21 +524,20 @@ pub struct AllTasks {
     pub limit: u32,
     /// The first task uid returned
     pub from: Option<u32>,
-    /// Value to send in from to fetch the next slice of results. Null when all data has been browsed
+    /// Value to pass as `from` parameter to get the next page. When `null`, there are no more tasks to retrieve.
     pub next: Option<u32>,
 }
 
-/// Get all tasks
+/// List tasks
 ///
-/// Get all [tasks](https://docs.meilisearch.com/learn/advanced/asynchronous_operations.html)
-#[utoipa::path(
-    get,
-    path = "",
-    tag = "Tasks",
+/// The `/tasks` route returns information about [asynchronous operations](https://docs.meilisearch.com/learn/advanced/asynchronous_operations.html) (indexing, document updates, settings changes, and so on).
+///
+/// Tasks are returned in descending order of uid by default, so the most recently created or updated tasks appear first. Results are paginated and can be filtered using query parameters such as `indexUids`, `statuses`, `types`, and date ranges.
+#[routes::path(
     security(("Bearer" = ["tasks.get", "tasks.*", "*"])),
     params(TasksFilterQuery),
     responses(
-        (status = 200, description = "Get all tasks", body = AllTasks, content_type = "application/json", example = json!(
+        (status = 200, description = "The list of tasks is returned.", body = AllTasks, content_type = "application/json", example = json!(
             {
                 "results": [
                     {
@@ -575,7 +560,7 @@ pub struct AllTasks {
               "next": null
             }
         )),
-        (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "The Authorization header is missing. It must use the bearer authorization method.",
                 "code": "missing_authorization_header",
@@ -609,17 +594,96 @@ async fn get_tasks(
     Ok(HttpResponse::Ok().json(tasks))
 }
 
-/// Get a task
+/// Stream tasks changes
 ///
-/// Get a [task](https://www.meilisearch.com/docs/learn/async/asynchronous_operations)
-#[utoipa::path(
-    get,
-    path = "/{taskUid}",
-    tag = "Tasks",
+/// The `/tasks/stream` route returns information about [asynchronous operations](https://docs.meilisearch.com/learn/advanced/asynchronous_operations.html) (indexing, document updates, settings changes, and so on).
+///
+/// Tasks are sent throught an SSE stream any time their status changes, i.e., enqueued, processing, succeeded, failed.
+#[routes::path(
     security(("Bearer" = ["tasks.get", "tasks.*", "*"])),
-    params(("taskUid", format = UInt32, example = "0", description = "The task identifier", nullable = false)),
     responses(
-        (status = 200, description = "Task successfully retrieved", body = TaskView, content_type = "application/json", example = json!(
+        (status = 200, description = "Stream of tasks changes.", body = TaskView, content_type = "application/x-ndjson", example = json!(
+            {
+                "uid": 144,
+                "indexUid": "mieli",
+                "status": "succeeded",
+                "type": "indexCreation",
+                "canceledBy": null,
+                "details": null,
+                "error": null,
+                "duration": "PT0.009330S",
+                "enqueuedAt": "2024-08-08T09:01:13.348471Z",
+                "startedAt": "2024-08-08T09:01:13.349442Z",
+                "finishedAt": "2024-08-08T09:01:13.358772Z"
+            }
+        )),
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
+            {
+                "message": "The Authorization header is missing. It must use the bearer authorization method.",
+                "code": "missing_authorization_header",
+                "type": "auth",
+                "link": "https://docs.meilisearch.com/errors#missing_authorization_header"
+            }
+        )),
+    )
+)]
+async fn get_tasks_stream(
+    index_scheduler: GuardedData<ActionPolicy<{ actions::TASKS_GET }>, Data<IndexScheduler>>,
+    params: AwebQueryParameter<TasksFilterQuery, DeserrQueryParamError>,
+) -> Result<impl Responder, ResponseError> {
+    index_scheduler.features().check_tasks_streaming_route("calling the /tasks/stream route")?;
+
+    let query = Query { limit: Some(u32::MAX), ..params.into_inner().into_query() };
+    let filters = index_scheduler.filters().clone();
+
+    let (tx, rx) = tokio::sync::mpsc::channel(10);
+    let _join_handle = Handle::current().spawn(async move {
+        let mut wake_up = index_scheduler.as_ref().scheduler.wake_up.resubscribe();
+
+        'listener: loop {
+            // wait for new tasks to be available. Every time tasks statuses
+            // change this loop is unblocked and fetches new tasks info.
+            let query = match wake_up.recv().await {
+                // We skip all the tasks when they come from a dump import
+                Ok(ModifiedTasks::StartProcessing) => continue,
+                Ok(ModifiedTasks::Some { ids }) => {
+                    Query { uids: Some(ids.into_iter().collect()), ..query.clone() }
+                }
+                Err(RecvError::Closed) => break 'listener,
+                Err(RecvError::Lagged(_)) => continue,
+            };
+
+            let tasks = match index_scheduler.get_tasks_from_authorized_indexes(&query, &filters) {
+                Ok((tasks, _)) => tasks,
+                Err(e) => {
+                    tracing::error!("Impossible to get tasks from authorized indexes: {e}");
+                    break 'listener;
+                }
+            };
+
+            for task in tasks.iter().map(TaskView::from_task) {
+                let data = sse::Data::new_json(task).unwrap();
+                if tx.send(Event::Data(data)).await.is_err() {
+                    break 'listener;
+                }
+            }
+        }
+    });
+
+    Ok(Sse::from_infallible_receiver(rx)
+        .with_retry_duration(std::time::Duration::from_secs(10))
+        .customize()
+        .insert_header(("X-Accel-Buffering", "no")))
+}
+
+/// Get task
+///
+/// Retrieve a single [task](https://www.meilisearch.com/docs/learn/async/asynchronous_operations) by its uid.
+#[routes::path(
+    security(("Bearer" = ["tasks.get", "tasks.*", "*"])),
+    params(("task_id" = u32, format = UInt32, example = 0, description = "The task identifier.", nullable = false)),
+    responses(
+        (status = 200, description = "Task successfully retrieved.", body = TaskView, content_type = "application/json", example = json!(
             {
                 "uid": 1,
                 "indexUid": "movies",
@@ -634,7 +698,7 @@ async fn get_tasks(
                 "finishedAt": "2021-01-01T09:39:02.000000Z"
             }
         )),
-        (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "The Authorization header is missing. It must use the bearer authorization method.",
                 "code": "missing_authorization_header",
@@ -642,7 +706,7 @@ async fn get_tasks(
                 "link": "https://docs.meilisearch.com/errors#missing_authorization_header"
             }
         )),
-        (status = 404, description = "The task uid does not exist", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 404, description = "The task uid does not exist.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "Task :taskUid not found.",
                 "code": "task_not_found",
@@ -677,18 +741,16 @@ async fn get_task(
     }
 }
 
-/// Get a task's documents.
+/// Get task's document payload
 ///
-/// Get a [task's documents file](https://www.meilisearch.com/docs/learn/async/asynchronous_operations).
-#[utoipa::path(
-    get,
-    path = "/{taskUid}/documents",
-    tag = "Tasks",
+/// Retrieve the document payload that was sent with this [task](https://www.meilisearch.com/docs/learn/async/asynchronous_operations).
+/// Only available for document-related tasks that are enqueued or processing.
+#[routes::path(
     security(("Bearer" = ["tasks.get", "tasks.*", "*"])),
-    params(("taskUid", format = UInt32, example = "0", description = "The task identifier", nullable = false)),
+    params(("task_id" = u32, format = UInt32, example = 0, description = "The task identifier.", nullable = false)),
     responses(
-        (status = 200, description = "The content of the task update", body = serde_json::Value, content_type = "application/x-ndjson"),
-        (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 200, description = "The content of the task update.", body = serde_json::Value, content_type = "application/x-ndjson"),
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "The Authorization header is missing. It must use the bearer authorization method.",
                 "code": "missing_authorization_header",
@@ -696,7 +758,7 @@ async fn get_task(
                 "link": "https://docs.meilisearch.com/errors#missing_authorization_header"
             }
         )),
-        (status = 404, description = "The task uid does not exist", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 404, description = "The task uid does not exist.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "Task :taskUid not found.",
                 "code": "task_not_found",

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::fmt::Write;
 use std::{io, str};
@@ -12,7 +12,7 @@ use thiserror::Error;
 
 use crate::constants::{RESERVED_GEOJSON_FIELD_NAME, RESERVED_GEO_FIELD_NAME};
 use crate::documents::{self, DocumentsBatchCursorError};
-use crate::thread_pool_no_abort::PanicCatched;
+use crate::thread_pool_no_abort::CaughtPanic;
 use crate::vector::settings::EmbeddingSettings;
 use crate::{CriterionError, DocumentId, FieldId, Object, SortError};
 
@@ -63,7 +63,7 @@ pub enum InternalError {
     #[error(transparent)]
     RayonThreadPool(#[from] ThreadPoolBuildError),
     #[error(transparent)]
-    PanicInThreadPool(#[from] PanicCatched),
+    PanicInThreadPool(#[from] CaughtPanic),
     #[error(transparent)]
     SerdeJson(#[from] serde_json::Error),
     #[error(transparent)]
@@ -108,6 +108,8 @@ pub enum SerializationError {
     Encoding { db_name: Option<&'static str> },
     #[error("number is not a valid finite number")]
     InvalidNumberSerialization,
+    #[error("failed to serialize index filter to filter string")]
+    FailedToSerializeFilter,
 }
 
 impl From<cellulite::Error> for Error {
@@ -145,33 +147,24 @@ and can not be more than 511 bytes.", .document_id.to_string()
     )]
     InvalidDocumentId { document_id: Value },
     #[error("Invalid facet distribution: {}",
-        if .invalid_facets_name.len() == 1 {
-            let field = .invalid_facets_name.iter().next().unwrap();
-            match .matching_rule_indices.get(field) {
+        {
+            let field = .invalid_facet_pattern;
+            match .matching_rule_index {
                 Some(rule_index) => format!("Attribute `{}` matched rule #{} in filterableAttributes, but this rule does not enable filtering.\nHint: enable filtering in rule #{} by modifying the features.filter object\nHint: prepend another rule matching `{}` with appropriate filter features before rule #{}",
                     field, rule_index, rule_index, field, rule_index),
                 None => match .valid_patterns.is_empty() {
-                    true => format!("Attribute `{}` is not filterable. This index does not have configured filterable attributes.", field),
-                    false => format!("Attribute `{}` is not filterable. Available filterable attributes patterns are: `{}`.",
+                    true => format!("Pattern `{}` is not filterable. This index does not have configured filterable attributes.", field),
+                    false => format!("Pattern `{}` is not filterable. Available filterable attributes patterns are: `{}`.",
                         field,
                         .valid_patterns.iter().map(AsRef::as_ref).collect::<Vec<&str>>().join(", ")),
                 }
             }
-        } else {
-            format!("Attributes `{}` are not filterable. {}",
-                .invalid_facets_name.iter().map(AsRef::as_ref).collect::<Vec<&str>>().join(", "),
-                match .valid_patterns.is_empty() {
-                    true => "This index does not have configured filterable attributes.".to_string(),
-                    false => format!("Available filterable attributes patterns are: `{}`.",
-                        .valid_patterns.iter().map(AsRef::as_ref).collect::<Vec<&str>>().join(", ")),
-                }
-            )
         }
     )]
     InvalidFacetsDistribution {
-        invalid_facets_name: BTreeSet<String>,
+        invalid_facet_pattern: String,
         valid_patterns: BTreeSet<String>,
-        matching_rule_indices: HashMap<String, usize>,
+        matching_rule_index: Option<usize>,
     },
     #[error(transparent)]
     InvalidGeoField(#[from] Box<GeoError>),
@@ -207,6 +200,10 @@ and can not be more than 511 bytes.", .document_id.to_string()
         operator: String,
         rule_index: usize,
     },
+    #[error("Filter operator `{operator} is not allowed for the special attribute `_shard`.\n  - Note: allowed operators: =, !=, IN. \n  - Note: other operators are not allowed for the special attribute `_shard`.")]
+    FilterShardOperatorNotAllowed { operator: String },
+    #[error("Shard `{shard}` does not exist")]
+    FilterShardNotExist { shard: String },
     #[error("Attribute `{}` is not sortable. {}",
         .field,
         match .valid_fields.is_empty() {
@@ -428,10 +425,15 @@ and can not be more than 511 bytes.", .document_id.to_string()
     DocumentEditionRuntimeError(Box<EvalAltResult>),
     #[error("Document edition runtime error encountered while compiling the function: {0}")]
     DocumentEditionCompilationError(rhai::ParseError),
+    #[error("`.chat.documentTemplate`: Invalid document template: {0}.")]
+    InvalidChatSettingsDocumentTemplate(crate::prompt::error::NewPromptError),
     #[error("`.chat.documentTemplateMaxBytes`: `documentTemplateMaxBytes` cannot be zero")]
     InvalidChatSettingsDocumentTemplateMaxBytes,
     #[error("{0}")]
     DocumentEmbeddingError(String),
+    #[error("Mixed usage of the attribute, attributeRank, and wordPosition ranking rules. \
+        You must either use the attribute ranking rule alone or the attributeRank and wordPosition ranking rules.")]
+    MixedAttributeRankingRulesUsage,
 }
 
 impl From<crate::vector::Error> for Error {

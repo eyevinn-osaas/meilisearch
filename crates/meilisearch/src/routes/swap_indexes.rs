@@ -1,42 +1,38 @@
 use actix_web::web::Data;
 use actix_web::{web, HttpRequest, HttpResponse};
 use deserr::actix_web::AwebJson;
-use deserr::Deserr;
 use index_scheduler::IndexScheduler;
 use meilisearch_types::deserr::DeserrJsonError;
 use meilisearch_types::error::deserr_codes::{InvalidSwapIndexes, InvalidSwapRename};
-use meilisearch_types::error::ResponseError;
+use meilisearch_types::error::{AuthenticationError, ResponseError};
 use meilisearch_types::index_uid::IndexUid;
 use meilisearch_types::tasks::{IndexSwap, KindWithContent};
 use serde::Serialize;
-use utoipa::{OpenApi, ToSchema};
 
-use super::{get_task_id, is_dry_run, SummarizedTaskView};
+use super::SummarizedTaskView;
 use crate::analytics::{Aggregate, Analytics};
 use crate::error::MeilisearchHttpError;
 use crate::extractors::authentication::policies::*;
-use crate::extractors::authentication::{AuthenticationError, GuardedData};
-use crate::extractors::sequential_extractor::SeqHandler;
+use crate::extractors::authentication::GuardedData;
 use crate::proxy::{proxy, task_network_and_check_leader_and_version, Body};
-use crate::Opt;
 
-#[derive(OpenApi)]
-#[openapi(paths(swap_indexes))]
+#[routes::routes(
+    routes(
+        "" => post(swap_indexes),
+    ),
+    tag = "Indexes",
+)]
 pub struct SwapIndexesApi;
 
-pub fn configure(cfg: &mut web::ServiceConfig) {
-    cfg.service(web::resource("").route(web::post().to(SeqHandler(swap_indexes))));
-}
-
 /// Request body for swapping two indexes
-#[derive(Deserr, Serialize, Debug, Clone, PartialEq, Eq, ToSchema)]
-#[deserr(error = DeserrJsonError, rename_all = camelCase, deny_unknown_fields)]
+#[routes::request(proxied)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwapIndexesPayload {
-    /// Array of the two index UIDs to be swapped
-    #[deserr(error = DeserrJsonError<InvalidSwapIndexes>, missing_field_error = DeserrJsonError::missing_swap_indexes)]
+    /// Array of the two index names to be swapped
+    #[request(required, error = DeserrJsonError<InvalidSwapIndexes>, missing_field_error = DeserrJsonError::missing_swap_indexes)]
     indexes: Vec<IndexUid>,
     /// If true, rename the first index to the second instead of swapping
-    #[deserr(default, error = DeserrJsonError<InvalidSwapRename>)]
+    #[request(default, error = DeserrJsonError<InvalidSwapRename>)]
     rename: bool,
 }
 
@@ -65,20 +61,16 @@ impl Aggregate for IndexSwappedAnalytics {
 
 /// Swap indexes
 ///
-/// Swap the documents, settings, and task history of two or more indexes.
-/// You can only swap indexes in pairs. However, a single request can swap as
-/// many index pairs as you wish. Swapping indexes is an atomic transaction:
-/// either all indexes are successfully swapped, or none are. Swapping indexA
-/// and indexB will also replace every mention of indexA by indexB and
-/// vice-versa in the task history. enqueued tasks are left unmodified.
-#[utoipa::path(
-    post,
-    path = "",
-    tag = "Indexes",
-    security(("Bearer" = ["search", "*"])),
-    request_body = Vec<SwapIndexesPayload>,
+/// Swap the documents, primary key, settings, and task history of two or more indexes.
+///
+/// Indexes are swapped in pairs; a single request can include multiple pairs.
+/// The operation is atomic: either all swaps succeed or none do. In the task history, every mention of one index uid is replaced by the other and vice versa.
+/// Enqueued tasks are left unmodified.
+#[routes::path(
+    security(("Bearer" = ["indexes.swap", "*"])),
+    request_body(content = Vec<SwapIndexesPayload>),
     responses(
-        (status = OK, description = "Task successfully enqueued", body = SummarizedTaskView, content_type = "application/json", example = json!(
+        (status = 202, description = "Task successfully enqueued.", body = SummarizedTaskView, content_type = "application/json", example = json!(
             {
                 "taskUid": 3,
                 "indexUid": null,
@@ -87,7 +79,7 @@ impl Aggregate for IndexSwappedAnalytics {
                 "enqueuedAt": "2021-08-12T10:00:00.000000Z"
             }
         )),
-        (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "The Authorization header is missing. It must use the bearer authorization method.",
                 "code": "missing_authorization_header",
@@ -101,7 +93,6 @@ pub async fn swap_indexes(
     index_scheduler: GuardedData<ActionPolicy<{ actions::INDEXES_SWAP }>, Data<IndexScheduler>>,
     params: AwebJson<Vec<SwapIndexesPayload>, DeserrJsonError>,
     req: HttpRequest,
-    opt: web::Data<Opt>,
     analytics: web::Data<Analytics>,
 ) -> Result<HttpResponse, ResponseError> {
     let params = params.into_inner();
@@ -136,11 +127,9 @@ pub async fn swap_indexes(
     }
 
     let task = KindWithContent::IndexSwap { swaps };
-    let uid = get_task_id(&req, &opt)?;
-    let dry_run = is_dry_run(&req, &opt)?;
     let scheduler = index_scheduler.clone();
     let mut task = tokio::task::spawn_blocking(move || {
-        scheduler.register_with_custom_metadata(task, uid, None, dry_run, task_network)
+        scheduler.register_with_custom_metadata(task, None, task_network)
     })
     .await??;
 

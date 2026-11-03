@@ -22,8 +22,10 @@ content of the scheduler or enqueue new tasks.
 */
 
 mod dump;
+mod dynamic_search_rules;
 pub mod error;
 mod features;
+pub mod filter;
 mod index_mapper;
 #[cfg(test)]
 mod insta_snapshot;
@@ -33,6 +35,7 @@ mod queue;
 mod scheduler;
 #[cfg(test)]
 mod test_utils;
+pub mod timeouts;
 pub mod upgrade;
 mod utils;
 pub mod uuid_codec;
@@ -42,9 +45,11 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub type TaskId = u32;
 
 use std::collections::{BTreeMap, HashMap};
+use std::env::VarError;
 use std::io::{self, BufReader, Read};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -54,23 +59,31 @@ pub use error::Error;
 pub use features::RoFeatures;
 use flate2::bufread::GzEncoder;
 use flate2::Compression;
+use meilisearch_auth::AuthFilter;
 use meilisearch_types::batches::Batch;
+use meilisearch_types::error::AuthenticationError;
 use meilisearch_types::features::{
     ChatCompletionSettings, InstanceTogglableFeatures, RuntimeTogglableFeatures,
 };
 use meilisearch_types::heed::byteorder::BE;
 use meilisearch_types::heed::types::{DecodeIgnore, SerdeJson, Str, I128};
-use meilisearch_types::heed::{self, Database, Env, RoTxn, WithoutTls};
+use meilisearch_types::heed::{
+    self, CommitOrAbort, Database, Env, OnCommit, RoTxn, RwTxn, Unspecified, WithoutTls,
+};
+use meilisearch_types::index_uid::UserIndex;
+use meilisearch_types::milli::dynamic_search_rules::DsrFuel;
+use meilisearch_types::milli::sharding::Shards;
 use meilisearch_types::milli::update::IndexerConfig;
 use meilisearch_types::milli::vector::json_template::JsonTemplate;
 use meilisearch_types::milli::vector::{
     Embedder, EmbedderOptions, RuntimeEmbedder, RuntimeEmbedders, RuntimeFragment,
 };
 use meilisearch_types::milli::{self, Index};
-use meilisearch_types::network::Network;
+use meilisearch_types::network::route::Status;
+use meilisearch_types::network::{Network, RemoteAvailability};
 use meilisearch_types::task_view::TaskView;
 use meilisearch_types::tasks::network::{
-    DbTaskNetwork, ImportData, ImportMetadata, Origin, TaskNetwork,
+    DbTaskNetwork, NetworkTopologyChange, Origin, TaskNetwork,
 };
 use meilisearch_types::tasks::{KindWithContent, Task};
 use meilisearch_types::webhooks::{Webhook, WebhooksDumpView, WebhooksView};
@@ -81,11 +94,15 @@ use roaring::RoaringBitmap;
 use scheduler::Scheduler;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+use tokio::sync::broadcast::error::RecvError;
+pub use utils::{ReqwestRequestWrapper, UreqRequestWrapper};
 use uuid::Uuid;
 use versioning::Versioning;
 
+use crate::dynamic_search_rules::DynamicSearchRules;
 use crate::index_mapper::IndexMapper;
 use crate::processing::ProcessingTasks;
+pub use crate::scheduler::ModifiedTasks;
 use crate::utils::clamp_to_page_size;
 
 pub(crate) type BEI128 = I128<BE>;
@@ -95,6 +112,7 @@ const TASK_SCHEDULER_SIZE_THRESHOLD_PERCENT_INT: u64 = 40;
 mod db_name {
     pub const CHAT_SETTINGS: &str = "chat-settings";
     pub const PERSISTED: &str = "persisted";
+    pub const DYNAMIC_SEARCH_RULES: &str = "dynamic-search-rules";
 }
 
 mod db_keys {
@@ -136,9 +154,6 @@ pub struct IndexSchedulerOptions {
     /// Set to `true` iff the index scheduler is allowed to automatically
     /// batch tasks together, to process multiple tasks at once.
     pub autobatching_enabled: bool,
-    /// Set to `true` iff the index scheduler is allowed to automatically
-    /// delete the finished tasks when there are too many tasks.
-    pub cleanup_enabled: bool,
     /// The maximum number of tasks stored in the task queue before starting
     /// to auto schedule task deletions.
     pub max_number_of_tasks: usize,
@@ -152,48 +167,45 @@ pub struct IndexSchedulerOptions {
     pub export_default_payload_size_bytes: Byte,
     /// The experimental features enabled for this instance.
     pub instance_features: InstanceTogglableFeatures,
-    /// Whether the index scheduler is able to auto upgrade or not.
-    pub auto_upgrade: bool,
     /// The maximal number of entries in the search query cache of an embedder.
     ///
     /// 0 disables the cache.
     pub embedding_cache_cap: usize,
-    /// Snapshot compaction status.
-    pub experimental_no_snapshot_compaction: bool,
+    /// IP policy for requests performed by the index scheduler.
+    pub ip_policy: http_client::policy::IpPolicy,
+    /// Fuel for Dynamic Search Rules
+    pub dsr_fuel: DsrFuel,
 }
 
 /// Structure which holds meilisearch's indexes and schedules the tasks
 /// to be performed on them.
 pub struct IndexScheduler {
     /// The LMDB environment which the DBs are associated with.
-    pub(crate) env: Env<WithoutTls>,
+    pub env: Env<WithoutTls>,
 
     /// The list of tasks currently processing
     pub(crate) processing_tasks: Arc<RwLock<ProcessingTasks>>,
 
     /// A database containing only the version of the index-scheduler
-    pub version: versioning::Versioning,
+    pub version: versioning::Versioning<'static>,
     /// The queue containing both the tasks and the batches.
-    pub queue: queue::Queue,
+    pub queue: queue::Queue<'static>,
     /// In charge of creating, opening, storing and returning indexes.
-    pub(crate) index_mapper: IndexMapper,
+    pub(crate) index_mapper: IndexMapper<'static>,
     /// In charge of fetching and setting the status of experimental features.
-    features: features::FeatureData,
+    features: features::FeatureData<'static>,
 
     /// Stores the custom chat prompts and other settings of the indexes.
-    pub(crate) chat_settings: Database<Str, SerdeJson<ChatCompletionSettings>>,
+    pub(crate) chat_settings: Database<'static, Str, SerdeJson<ChatCompletionSettings>>,
 
     /// Everything related to the processing of the tasks
     pub scheduler: scheduler::Scheduler,
 
-    /// Whether we should automatically cleanup the task queue or not.
-    pub(crate) cleanup_enabled: bool,
-
-    /// Whether we should use the old document indexer or the new one.
-    pub(crate) experimental_no_edition_2024_for_dumps: bool,
-
     /// A database to store single-keyed data that is persisted across restarts.
-    persisted: Database<Str, Str>,
+    persisted: Database<'static, Str, Str>,
+
+    /// A legacy database that used to store dynamic search rules before they became a dedicated index
+    legacy_dsr: Database<'static, Unspecified, Unspecified>,
 
     /// Webhook, loaded and stored in the `persisted` database
     webhooks: Arc<Webhooks>,
@@ -228,6 +240,11 @@ pub struct IndexScheduler {
 
     /// The tokio runtime used for asynchronous tasks.
     runtime: Option<tokio::runtime::Handle>,
+
+    web_client: http_client::reqwest::Client,
+
+    /// Fuel for dynamic search rules
+    dsr_fuel: DsrFuel,
 }
 
 impl IndexScheduler {
@@ -240,9 +257,9 @@ impl IndexScheduler {
             scheduler: self.scheduler.private_clone(),
 
             index_mapper: self.index_mapper.clone(),
-            cleanup_enabled: self.cleanup_enabled,
-            experimental_no_edition_2024_for_dumps: self.experimental_no_edition_2024_for_dumps,
             persisted: self.persisted,
+            legacy_dsr: self.legacy_dsr,
+
             export_default_payload_size_bytes: self.export_default_payload_size_bytes,
 
             webhooks: self.webhooks.clone(),
@@ -256,6 +273,8 @@ impl IndexScheduler {
             features: self.features.clone(),
             chat_settings: self.chat_settings,
             runtime: self.runtime.clone(),
+            web_client: self.web_client.clone(),
+            dsr_fuel: self.dsr_fuel,
         }
     }
 
@@ -266,6 +285,55 @@ impl IndexScheduler {
             + features::FeatureData::nb_db()
             + 1 // chat-prompts
             + 1 // persisted
+            + 1 // legacy dynamic search rules
+    }
+
+    /// Return the used database size (i.e.: The size **without** the free pages)
+    pub fn used_size(&self) -> Result<u64> {
+        let rtxn = self.read_txn()?;
+        self.used_size_with_txn(&rtxn)
+    }
+
+    /// Return the used database size (i.e.: The size **without** the free pages)
+    fn used_size_with_txn(&self, rtxn: &RoTxn) -> Result<u64> {
+        let Self {
+            env,
+            processing_tasks: _,
+            version,
+            queue,
+            index_mapper,
+            features,
+            chat_settings,
+            scheduler: _,
+            persisted,
+            legacy_dsr,
+            webhooks: _,
+            embedders: _,
+            export_default_payload_size_bytes: _,
+            runtime: _,
+            web_client: _,
+            dsr_fuel: _,
+
+            #[cfg(test)]
+                test_breakpoint_sdr: _,
+            #[cfg(test)]
+                planned_failures: _,
+            #[cfg(test)]
+                run_loop_iteration: _,
+        } = self;
+
+        let total_size = env.unnamed_database_stat().non_free_page_size()
+            + chat_settings.stat(rtxn)?.non_free_page_size()
+            + persisted.stat(rtxn)?.non_free_page_size()
+            + legacy_dsr.stat(rtxn)?.non_free_page_size();
+
+        let total_size = total_size as u64
+            + version.used_size(rtxn)?
+            + queue.used_size(rtxn)?
+            + features.used_size(rtxn)?
+            + index_mapper.used_size(rtxn)?;
+
+        Ok(total_size)
     }
 
     /// Create an index scheduler and start its run loop.
@@ -275,8 +343,7 @@ impl IndexScheduler {
         from_db_version: (u32, u32, u32),
         runtime: Option<tokio::runtime::Handle>,
     ) -> Result<Self> {
-        let this = Self::new_without_run(options, auth_env, from_db_version, runtime)?;
-
+        let mut this = Self::new_without_run(options, auth_env, from_db_version, runtime)?;
         this.run();
         Ok(this)
     }
@@ -316,43 +383,127 @@ impl IndexScheduler {
         let env = unsafe {
             let env_options = heed::EnvOpenOptions::new();
             let mut env_options = env_options.read_txn_without_tls();
+
+            // You can find more details about this experimental
+            // environment variable on the following GitHub discussion:
+            // <https://github.com/orgs/meilisearch/discussions/806>
+            let max_readers = match std::env::var("MEILI_EXPERIMENTAL_TASK_QUEUE_MAX_READERS") {
+                Ok(value) => u32::from_str(&value).unwrap(),
+                Err(VarError::NotPresent) => 1024,
+                Err(VarError::NotUnicode(value)) => panic!(
+                    "Invalid unicode for the `MEILI_EXPERIMENTAL_TASK_QUEUE_MAX_READERS` env var: {value:?}"
+                ),
+            };
+            env_options.max_readers(max_readers);
+
             env_options
                 .max_dbs(Self::nb_db())
                 .map_size(budget.task_db_size)
                 .open(&options.tasks_path)
         }?;
 
-        // We **must** starts by upgrading the version because it'll also upgrade the required database before we can open them
-        let version = versioning::Versioning::new(&env, from_db_version)?;
+        // We **must** start by upgrading the version because it'll also upgrade the required database before we can open them
 
-        let mut wtxn = env.write_txn()?;
+        struct Databases<'e> {
+            version: versioning::Versioning<'e>,
+            queue: Queue<'e>,
+            index_mapper: IndexMapper<'e>,
+            persisted: Database<'e, Str, Str>,
+            legacy_dsr: Database<'e, Unspecified, Unspecified>,
+            features: features::FeatureData<'e>,
+            chat_settings: Database<'e, Str, SerdeJson<ChatCompletionSettings>>,
+            webhooks: Webhooks,
+        }
 
-        let features = features::FeatureData::new(&env, &mut wtxn, options.instance_features)?;
-        let queue = Queue::new(&env, &mut wtxn, &options)?;
-        let index_mapper = IndexMapper::new(&env, &mut wtxn, &options, budget)?;
-        let chat_settings = env.create_database(&mut wtxn, Some(db_name::CHAT_SETTINGS))?;
+        impl<'e> OnCommit for Databases<'e> {
+            type Committed = Databases<'static>;
 
-        let persisted = env.create_database(&mut wtxn, Some(db_name::PERSISTED))?;
-        let webhooks_db = persisted.remap_data_type::<SerdeJson<Webhooks>>();
-        let mut webhooks = webhooks_db.get(&wtxn, db_keys::WEBHOOKS)?.unwrap_or_default();
-        webhooks
-            .with_cli(options.cli_webhook_url.clone(), options.cli_webhook_authorization.clone());
+            fn on_commit(self, token: &heed::CommitToken) -> Self::Committed {
+                let Self {
+                    version,
+                    queue,
+                    index_mapper,
+                    persisted,
+                    legacy_dsr,
+                    features,
+                    chat_settings,
+                    webhooks,
+                } = self;
 
-        wtxn.commit()?;
+                Databases {
+                    version: version.on_commit(token),
+                    queue: queue.on_commit(token),
+                    index_mapper: index_mapper.on_commit(token),
+                    persisted: persisted.on_commit(token),
+                    legacy_dsr: legacy_dsr.on_commit(token),
+                    features: features.on_commit(token),
+                    chat_settings: chat_settings.on_commit(token),
+                    webhooks,
+                }
+            }
+        }
+
+        let wtxn = env.write_txn()?;
+        let databases = env
+            .create_databases_and_commit(wtxn, |dbo, wtxn| -> Result<_> {
+                let version = versioning::Versioning::new(dbo, wtxn, from_db_version)?;
+                let features = features::FeatureData::new(dbo, wtxn, options.instance_features)?;
+                let queue = Queue::new(dbo, wtxn, &options)?;
+                let index_mapper = IndexMapper::new(dbo, wtxn, &options, budget)?;
+                let chat_settings = dbo.create_database(wtxn, Some(db_name::CHAT_SETTINGS))?;
+
+                let persisted = dbo.create_database(wtxn, Some(db_name::PERSISTED))?;
+                let legacy_dsr = dbo.create_database(wtxn, Some(db_name::DYNAMIC_SEARCH_RULES))?;
+
+                let webhooks_db = persisted.remap_data_type::<SerdeJson<Webhooks>>();
+                let mut webhooks = webhooks_db.get(wtxn, db_keys::WEBHOOKS)?.unwrap_or_default();
+                webhooks.with_cli(
+                    options.cli_webhook_url.clone(),
+                    options.cli_webhook_authorization.clone(),
+                );
+
+                Ok(CommitOrAbort::<_, ()>::Commit(Databases {
+                    version,
+                    queue,
+                    index_mapper,
+                    persisted,
+                    legacy_dsr,
+                    features,
+                    chat_settings,
+                    webhooks,
+                }))
+            })?
+            .unwrap_commit();
+
+        let Databases {
+            version,
+            queue,
+            index_mapper,
+            persisted,
+            legacy_dsr,
+            features,
+            chat_settings,
+            webhooks,
+        } = databases;
+
+        let scheduler = Scheduler::new(&options, auth_env);
+
+        let web_client = http_client::reqwest::ClientBuilder::new()
+            .prepare(|build| {
+                build.connect_timeout(std::time::Duration::from_secs(*timeouts::CONNECT_SECONDS))
+            })
+            .build_with_policies(scheduler.ip_policy.clone(), Default::default())
+            .unwrap();
 
         Ok(Self {
             processing_tasks: Arc::new(RwLock::new(ProcessingTasks::new())),
             version,
             queue,
-            scheduler: Scheduler::new(&options, auth_env),
-
+            scheduler,
             index_mapper,
             env,
-            cleanup_enabled: options.cleanup_enabled,
-            experimental_no_edition_2024_for_dumps: options
-                .indexer_config
-                .experimental_no_edition_2024_for_dumps,
             persisted,
+            legacy_dsr,
             webhooks: Arc::new(webhooks),
             embedders: Default::default(),
             export_default_payload_size_bytes: options.export_default_payload_size_bytes,
@@ -366,6 +517,8 @@ impl IndexScheduler {
             features,
             chat_settings,
             runtime,
+            web_client,
+            dsr_fuel: options.dsr_fuel,
         })
     }
 
@@ -437,7 +590,9 @@ impl IndexScheduler {
         let mut index_count = budget / base_map_size;
         if index_count < 2 {
             // take a bit less than half than the budget to make sure we can always afford to open an index
-            let map_size = (budget * 2) / 5;
+            // clamp to the page size like the other budget paths: heed rejects an
+            // unaligned map_size on platforms with a larger page size (e.g. Windows, 4096B).
+            let map_size = clamp_to_page_size((budget * 2) / 5);
             // single index of max budget
             tracing::debug!("1 index of {map_size}B can be opened simultaneously.");
             return IndexBudget { map_size, index_count: 1, task_db_size };
@@ -472,26 +627,34 @@ impl IndexScheduler {
     ///
     /// This function will execute in a different thread and must be called
     /// only once per index scheduler.
-    fn run(&self) {
+    fn run(&mut self) {
         // If the number of batched tasks is 0, we don't need to run the scheduler at all.
         // It will never be able to process any tasks.
         if self.scheduler.max_number_of_batched_tasks == 0 {
             return;
         }
-        let run = self.private_clone();
+        let mut run = self.private_clone();
         std::thread::Builder::new()
             .name(String::from("scheduler"))
             .spawn(move || {
                 #[cfg(test)]
                 run.breakpoint(test_utils::Breakpoint::Init);
 
-                run.scheduler.wake_up.wait_timeout(std::time::Duration::from_secs(60));
-
                 loop {
-                    let ret = catch_unwind(AssertUnwindSafe(|| run.tick()));
-                    match ret {
+                    match catch_unwind(AssertUnwindSafe(|| run.tick())) {
                         Ok(Ok(TickOutcome::TickAgain(_))) => (),
-                        Ok(Ok(TickOutcome::WaitForSignal)) => run.scheduler.wake_up.wait(),
+                        Ok(Ok(TickOutcome::WaitForSignal)) => {
+                            // no panic: this function is called in a freshly spawned thread and so
+                            // is not within an asynchronous execution context.
+                            match run.scheduler.wake_up.blocking_recv() {
+                                Ok(_) => (),
+                                Err(RecvError::Closed) => break,
+                                // The receiver lost messages as it was lagging behind the senders. We definitely
+                                // received a message in this case, so we will tick again. As the tick will catch
+                                // up with any newly received tasks, it is fair to skip older messages.
+                                Err(RecvError::Lagged(_)) => continue,
+                            }
+                        },
                         Ok(Ok(TickOutcome::StopProcessingForever)) => break,
                         Ok(Err(e)) => {
                             tracing::error!("{e}");
@@ -502,7 +665,6 @@ impl IndexScheduler {
                         }
                         Err(_panic) => {
                             tracing::error!("Internal error: Unexpected panic in the `IndexScheduler::run` method.");
-
                         }
                     }
                 }
@@ -511,17 +673,12 @@ impl IndexScheduler {
     }
 
     pub fn indexer_config(&self) -> &IndexerConfig {
-        &self.index_mapper.indexer_config
+        self.index_mapper.indexer_config()
     }
 
     /// Return the real database size (i.e.: The size **with** the free pages)
     pub fn size(&self) -> Result<u64> {
         Ok(self.env.real_disk_size()?)
-    }
-
-    /// Return the used database size (i.e.: The size **without** the free pages)
-    pub fn used_size(&self) -> Result<u64> {
-        Ok(self.env.non_free_pages_size()?)
     }
 
     /// Return the maximum possible database size
@@ -535,7 +692,7 @@ impl IndexScheduler {
             .saturating_sub(self.used_size()?))
     }
 
-    /// Return the index corresponding to the name.
+    /// Return the user index corresponding to the name.
     ///
     /// * If the index wasn't opened before, the index will be opened.
     /// * If the index doesn't exist on disk, the `IndexNotFoundError` is thrown.
@@ -548,21 +705,39 @@ impl IndexScheduler {
     /// Some configurations also can't reasonably open multiple indexes at once.
     /// If you need to fetch information from or perform an action on all indexes,
     /// see the `try_for_each_index` function.
-    pub fn index(&self, name: &str) -> Result<Index> {
+    pub fn user_index(&self, name: &str, auth_filter: &AuthFilter) -> Result<Index> {
+        if !auth_filter.is_index_authorized(name) {
+            return Err(Error::AuthenticationError(AuthenticationError::InvalidToken));
+        }
+
+        self.user_index_unsecured(name)
+    }
+
+    /// Same as `user_index` but without checking authorization.
+    ///
+    /// This function is not meant to be used outside of the index scheduler.
+    pub(crate) fn user_index_unsecured(&self, name: &str) -> Result<Index> {
+        let name = UserIndex::try_from_uid(name)?;
         let rtxn = self.env.read_txn()?;
         self.index_mapper.index(&rtxn, name)
     }
 
     /// Return the boolean referring if index exists.
-    pub fn index_exists(&self, name: &str) -> Result<bool> {
+    pub fn user_index_exists(&self, name: &str) -> Result<bool> {
+        let name = UserIndex::try_from_uid(name)?;
         let rtxn = self.env.read_txn()?;
         self.index_mapper.index_exists(&rtxn, name)
     }
 
     /// Return the name of all indexes without opening them.
-    pub fn index_names(&self) -> Result<Vec<String>> {
+    pub fn user_index_names(&self) -> Result<Vec<String>> {
         let rtxn = self.env.read_txn()?;
-        self.index_mapper.index_names(&rtxn)
+        let res = self
+            .index_mapper
+            .index_names::<UserIndex>(&rtxn)?
+            .map(|i| i.map(|i| i.uid().to_string()))
+            .collect();
+        res
     }
 
     /// Attempts `f` for each index that exists known to the index scheduler.
@@ -575,17 +750,20 @@ impl IndexScheduler {
     ///
     /// If many indexes exist, this operation can take time to complete (in the order of seconds for a 1000 of indexes) as it needs to open
     /// all the indexes.
-    pub fn try_for_each_index<U, V>(&self, f: impl FnMut(&str, &Index) -> Result<U>) -> Result<V>
+    pub fn try_for_each_user_index<U, V>(
+        &self,
+        f: impl FnMut(UserIndex, &Index) -> Result<U>,
+    ) -> Result<V>
     where
         V: FromIterator<U>,
     {
         let rtxn = self.env.read_txn()?;
-        self.index_mapper.try_for_each_index(&rtxn, f)
+        self.index_mapper.try_for_each_index::<U, V, UserIndex>(&rtxn, f)
     }
 
     /// Returns the total number of indexes available for the specified filter.
     /// And a `Vec` of the index_uid + its stats
-    pub fn paginated_indexes_stats(
+    pub fn paginated_user_indexes_stats(
         &self,
         filters: &meilisearch_auth::AuthFilter,
         from: usize,
@@ -596,26 +774,18 @@ impl IndexScheduler {
         let mut total = 0;
         let mut iter = self
             .index_mapper
-            .index_mapping
-            .iter(&rtxn)?
+            .index_names::<UserIndex>(&rtxn)?
             // in case of an error we want to keep the value to return it
-            .filter(|ret| {
-                ret.as_ref().map_or(true, |(name, _uuid)| filters.is_index_authorized(name))
-            })
+            .filter(|ret| ret.as_ref().map_or(true, |name| filters.is_index_authorized(name.uid())))
             .inspect(|_| total += 1)
             .skip(from);
         let ret = iter
             .by_ref()
             .take(limit)
-            .map(|ret| ret.map_err(Error::from))
             .map(|ret| {
-                ret.and_then(|(name, uuid)| {
-                    self.index_mapper.index_stats.get(&rtxn, &uuid).map_err(Error::from).and_then(
-                        |stat| {
-                            stat.map(|stat| (name.to_string(), stat))
-                                .ok_or(Error::CorruptedTaskQueue)
-                        },
-                    )
+                ret.and_then(|name| {
+                    let stats = self.index_mapper.stats_of(&rtxn, name)?;
+                    Ok((name.uid().to_string(), stats))
                 })
             })
             .collect::<Result<Vec<(String, index_mapper::IndexStats)>>>();
@@ -666,11 +836,6 @@ impl IndexScheduler {
         let index_tasks = self.queue.tasks.index_tasks(&rtxn, index)?;
         let nbr_index_processing_tasks = processing_tasks.intersection_len(&index_tasks);
         Ok(nbr_index_processing_tasks > 0)
-    }
-
-    /// Whether the index should use the old document indexer.
-    pub fn no_edition_2024_for_dumps(&self) -> bool {
-        self.experimental_no_edition_2024_for_dumps
     }
 
     /// Return the tasks matching the query from the user's point of view along
@@ -762,13 +927,17 @@ impl IndexScheduler {
     /// Register a new task in the scheduler.
     ///
     /// If it fails and data was associated with the task, it tries to delete the associated data.
-    pub fn register(
+    pub fn register(&self, kind: KindWithContent) -> Result<Task> {
+        self.register_with_custom_metadata_and_network(kind, None, None, None)
+    }
+
+    pub fn register_with_custom_metadata(
         &self,
         kind: KindWithContent,
-        task_id: Option<TaskId>,
-        dry_run: bool,
+        custom_metadata: Option<String>,
+        task_network: Option<TaskNetwork>,
     ) -> Result<Task> {
-        self.register_with_custom_metadata(kind, task_id, None, dry_run, None)
+        self.register_with_custom_metadata_and_network(kind, custom_metadata, task_network, None)
     }
 
     /// Register a new task in the scheduler, with metadata.
@@ -785,54 +954,67 @@ impl IndexScheduler {
     /// 2. The task to register matches the network version of the network topology change task
     ///
     /// Always accept the task if it is not an import task.
-    pub fn register_with_custom_metadata(
+    pub fn register_with_custom_metadata_and_network(
         &self,
         kind: KindWithContent,
-        task_id: Option<TaskId>,
         custom_metadata: Option<String>,
-        dry_run: bool,
         task_network: Option<TaskNetwork>,
+        new_network: Option<Network>,
     ) -> Result<Task> {
+        let mut wtxn = self.env.write_txn()?;
+
         // if the task doesn't delete or cancel anything and 40% of the task queue is full, we must refuse to enqueue the incoming task
         if !matches!(&kind, KindWithContent::TaskDeletion { tasks, .. } | KindWithContent::TaskCancelation { tasks, .. } if !tasks.is_empty())
-            && (self.env.non_free_pages_size()? * 100) / self.env.info().map_size as u64
+            && (self.used_size_with_txn(&wtxn)? * 100) / self.env.info().map_size as u64
                 > TASK_SCHEDULER_SIZE_THRESHOLD_PERCENT_INT
         {
             return Err(Error::NoSpaceLeftInTaskQueue);
         }
 
-        let mut wtxn = self.env.write_txn()?;
-
         if let Some(TaskNetwork::Import { import_from, network_change, metadata }) = &task_network {
-            self.update_network_task(&mut wtxn, import_from, network_change, metadata)?;
+            self.update_network_task(&mut wtxn, network_change, |network_topology_change| {
+                Ok(network_topology_change.receive_remote_task(
+                    &import_from.remote_name,
+                    import_from.index_name.as_deref(),
+                    metadata.task_key,
+                    import_from.document_count,
+                    metadata.index_count,
+                    metadata.total_index_documents,
+                )?)
+            })?;
         }
 
         let task = self.queue.register(
             &mut wtxn,
             &kind,
-            task_id,
             custom_metadata,
-            dry_run,
             task_network.map(DbTaskNetwork::from),
         )?;
 
         // If the registered task is a task cancelation
         // we inform the processing tasks to stop (if necessary).
         if let KindWithContent::TaskCancelation { tasks, .. } = kind {
-            let tasks_to_cancel = RoaringBitmap::from_iter(tasks);
-            if self.processing_tasks.read().unwrap().must_cancel_processing_tasks(&tasks_to_cancel)
-            {
+            if self.processing_tasks.read().unwrap().must_cancel_processing_tasks(&tasks) {
                 self.scheduler.must_stop_processing.must_stop();
             }
         }
 
-        if let Err(e) = wtxn.commit() {
+        let result = match new_network {
+            Some(new_network) => self.put_network(wtxn, new_network),
+            None => wtxn.commit().map_err(Into::into),
+        };
+
+        if let Err(e) = result {
             self.queue.delete_persisted_task_data(&task)?;
-            return Err(e.into());
+            return Err(e);
         }
 
         // notify the scheduler loop to execute a new tick
-        self.scheduler.wake_up.signal();
+        self.scheduler
+            .waker
+            .send(ModifiedTasks::Some { ids: RoaringBitmap::from([task.uid]) })
+            .unwrap();
+
         Ok(task)
     }
 
@@ -843,28 +1025,73 @@ impl IndexScheduler {
     ) -> Result<(), Error> {
         let mut wtxn = self.env.write_txn()?;
 
-        self.update_network_task(
-            &mut wtxn,
-            &ImportData { remote_name, index_name: None, document_count: 0 },
-            &origin,
-            &ImportMetadata { index_count: 0, task_key: None, total_index_documents: 0 },
-        )?;
+        let (task_uid, _) =
+            self.update_network_task(&mut wtxn, &origin, |network_topology_change| {
+                Ok(network_topology_change.receive_remote_task(
+                    &remote_name,
+                    None,
+                    None,
+                    0,
+                    0,
+                    0,
+                )?)
+            })?;
 
         wtxn.commit()?;
 
         // wake up the scheduler as the task state has changed
-        self.scheduler.wake_up.signal();
+        self.scheduler
+            .waker
+            .send(ModifiedTasks::Some { ids: RoaringBitmap::from([task_uid]) })
+            .unwrap();
 
         Ok(())
     }
 
-    fn update_network_task(
+    pub fn network_import_finished_for_remote(
+        &self,
+        remote_name: String,
+        successful: bool,
+        origin: Origin,
+    ) -> Result<(), Error> {
+        let mut wtxn = self.env.write_txn()?;
+        let (task_uid, has_changed) =
+            self.update_network_task(&mut wtxn, &origin, |network_topology_change| {
+                Ok(network_topology_change.receive_import_finished(&remote_name, successful)?)
+            })?;
+
+        wtxn.commit()?;
+
+        if has_changed {
+            self.scheduler
+                .waker
+                .send(ModifiedTasks::Some { ids: RoaringBitmap::from([task_uid]) })
+                .unwrap();
+        }
+        Ok(())
+    }
+
+    pub fn network_status_change_for_remote(
+        &self,
+        remote_name: String,
+        status: Status,
+    ) -> Result<(), Error> {
+        match status {
+            Status::Available => self.mark_remote_available(&remote_name),
+            Status::Unavailable => self.mark_remote_unavailable_indefinitely(remote_name),
+        }
+    }
+
+    /// Updates the first processing network task and returns it's ID.
+    fn update_network_task<F, O>(
         &self,
         wtxn: &mut heed::RwTxn<'_>,
-        import_from: &ImportData,
         network_change: &Origin,
-        metadata: &ImportMetadata,
-    ) -> Result<(), Error> {
+        update_fn: F,
+    ) -> Result<(TaskId, O), Error>
+    where
+        F: FnOnce(&mut NetworkTopologyChange) -> Result<O, Error>,
+    {
         let mut network_tasks = self
             .queue
             .tasks
@@ -907,18 +1134,18 @@ impl IndexScheduler {
             &mut network_task.kind
         else {
             tracing::error!("unexpected network kind for network task while registering task");
-            return Err(Error::CorruptedTaskQueue);
+            return Err(Error::CorruptedTaskQueue {
+                file: file!(),
+                message: "Unexpected network kind for network task while registering task"
+                    .to_string(),
+            });
         };
-        network_topology_change.receive_remote_task(
-            &import_from.remote_name,
-            import_from.index_name.as_deref(),
-            metadata.task_key,
-            import_from.document_count,
-            metadata.index_count,
-            metadata.total_index_documents,
-        )?;
+
+        let o = update_fn(network_topology_change)?;
+
         self.queue.tasks.update_task(wtxn, &mut network_task)?;
-        Ok(())
+
+        Ok((network_task.uid, o))
     }
 
     /// Register a new task coming from a dump in the scheduler.
@@ -928,23 +1155,24 @@ impl IndexScheduler {
     }
 
     /// Create a new index without any associated task.
-    pub fn create_raw_index(
+    pub fn create_raw_index<'a>(
         &self,
-        name: &str,
+        name: impl IndexUid<'a>,
         date: Option<(OffsetDateTime, OffsetDateTime)>,
+        shards: Option<Shards>,
     ) -> Result<Index> {
         let wtxn = self.env.write_txn()?;
-        let index = self.index_mapper.create_index(wtxn, name, date)?;
+        let index = self.index_mapper.create_index(wtxn, name, date, shards)?;
         Ok(index)
     }
 
-    pub fn refresh_index_stats(&self, name: &str) -> Result<()> {
+    pub fn refresh_index_stats<'a>(&self, name: impl IndexUid<'a>) -> Result<()> {
         let mut mapper_wtxn = self.env.write_txn()?;
         let index = self.index_mapper.index(&mapper_wtxn, name)?;
         let index_rtxn = index.read_txn()?;
 
         let stats = crate::index_mapper::IndexStats::new(&index, &index_rtxn)
-            .map_err(|e| Error::from_milli(e, Some(name.to_string())))?;
+            .map_err(|e| Error::from_milli(e, Some(name.uid().to_string())))?;
 
         self.index_mapper.store_stats_of(&mut mapper_wtxn, name, &stats)?;
         mapper_wtxn.commit()?;
@@ -973,7 +1201,15 @@ impl IndexScheduler {
                                 .tasks
                                 .get_task(self.rtxn, task_id)
                                 .map_err(io::Error::other)?
-                                .ok_or_else(|| io::Error::other(Error::CorruptedTaskQueue))?;
+                                .ok_or_else(|| {
+                                    io::Error::other(Error::CorruptedTaskQueue {
+                                        file: file!(),
+                                        message: format!(
+                                            "Task content not found for uid `{}` when notifying webhooks",
+                                            task_id
+                                        ),
+                                    })
+                                })?;
 
                             serde_json::to_writer(&mut self.buffer, &TaskView::from_task(&task))?;
                             self.buffer.push(b'\n');
@@ -1009,6 +1245,11 @@ impl IndexScheduler {
                 return;
             }
         };
+        let config = http_client::ureq::config::Config::builder()
+            .prepare(|config| config.timeout_global(Some(Duration::from_secs(30))))
+            .build();
+        let client =
+            http_client::ureq::Agent::new_with_config(config, self.scheduler.ip_policy.clone());
 
         std::thread::spawn(move || {
             for (uuid, Webhook { url, headers }) in webhooks.iter() {
@@ -1020,33 +1261,48 @@ impl IndexScheduler {
                     written: 0,
                 };
 
-                let reader = GzEncoder::new(BufReader::new(task_reader), Compression::default());
+                let mut reader =
+                    GzEncoder::new(BufReader::new(task_reader), Compression::default());
 
-                let mut request = ureq::post(url)
-                    .timeout(Duration::from_secs(30))
-                    .set("Content-Encoding", "gzip")
-                    .set("Content-Type", "application/x-ndjson");
+                let mut request = client
+                    .post(url)
+                    .header("Content-Encoding", "gzip")
+                    .header("Content-Type", "application/x-ndjson");
                 for (header_name, header_value) in headers.iter() {
-                    request = request.set(header_name, header_value);
+                    request = request.header(header_name, header_value);
                 }
-
-                if let Err(e) = request.send(reader) {
+                if let Err(e) = request.send(http_client::ureq::SendBody::from_reader(&mut reader))
+                {
                     tracing::error!("While sending data to the webhook {uuid}: {e}");
                 }
             }
         });
     }
 
-    pub fn index_stats(&self, index_uid: &str) -> Result<IndexStats> {
-        let is_indexing = self.is_index_processing(index_uid)?;
+    pub fn user_index_stats(&self, index_uid: &str) -> Result<IndexStats> {
+        let index_uid = UserIndex::try_from_uid(index_uid)?;
+
+        let is_indexing = self.is_index_processing(index_uid.uid())?;
         let rtxn = self.read_txn()?;
         let index_stats = self.index_mapper.stats_of(&rtxn, index_uid)?;
 
         Ok(IndexStats { is_indexing, inner_stats: index_stats })
     }
 
+    pub fn ip_policy(&self) -> &http_client::policy::IpPolicy {
+        &self.scheduler.ip_policy
+    }
+
+    pub fn web_client(&self) -> &http_client::reqwest::Client {
+        &self.web_client
+    }
+
     pub fn features(&self) -> RoFeatures {
         self.features.features()
+    }
+
+    pub fn remote_availability(&self) -> &RemoteAvailability {
+        self.features.remote_availability()
     }
 
     pub fn put_runtime_features(&self, features: RuntimeTogglableFeatures) -> Result<()> {
@@ -1055,14 +1311,26 @@ impl IndexScheduler {
         Ok(())
     }
 
-    pub fn put_network(&self, network: Network) -> Result<()> {
-        let wtxn = self.env.write_txn().map_err(Error::HeedTransaction)?;
-        self.features.put_network(wtxn, network)?;
-        Ok(())
+    pub fn put_network(&self, wtxn: RwTxn, network: Network) -> Result<()> {
+        self.features.put_network(wtxn, network)
     }
 
     pub fn network(&self) -> Network {
         self.features.network()
+    }
+
+    pub fn dynamic_search_rules(
+        &self,
+        features: RoFeatures,
+        disabled_action: &'static str,
+    ) -> Result<DynamicSearchRules<'_>> {
+        features.check_dynamic_search_rules(disabled_action)?;
+
+        Ok(DynamicSearchRules::new(self))
+    }
+
+    pub fn dsr_fuel(&self) -> DsrFuel {
+        self.dsr_fuel
     }
 
     pub fn update_runtime_webhooks(&self, runtime: RuntimeWebhooks) -> Result<()> {
@@ -1111,7 +1379,7 @@ impl IndexScheduler {
                         .into_inner()
                         .into_iter()
                         .map(|fragment| {
-                            let value = embedder_options.fragment(&fragment.name).unwrap();
+                            let value = embedder_options.indexing_fragment(&fragment.name).unwrap();
                             let template = JsonTemplate::new(value.clone()).unwrap();
                             RuntimeFragment { name: fragment.name, id: fragment.id, template }
                         })
@@ -1133,11 +1401,13 @@ impl IndexScheduler {
 
                     // add missing embedder
                     let embedder = Arc::new(
-                        Embedder::new(embedder_options.clone(), self.scheduler.embedding_cache_cap)
-                            .map_err(meilisearch_types::milli::vector::Error::from)
-                            .map_err(|err| {
-                                Error::from_milli(err.into(), Some(index_uid.clone()))
-                            })?,
+                        Embedder::new(
+                            embedder_options.clone(),
+                            self.scheduler.embedding_cache_cap,
+                            self.ip_policy().clone(),
+                        )
+                        .map_err(meilisearch_types::milli::vector::Error::from)
+                        .map_err(|err| Error::from_milli(err.into(), Some(index_uid.clone())))?,
                     );
                     {
                         let mut embedders = self.embedders.write().unwrap();
@@ -1214,8 +1484,10 @@ pub struct IndexStats {
     /// Whether this index is currently performing indexation, according to the scheduler.
     pub is_indexing: bool,
     /// Internal stats computed from the index.
-    pub inner_stats: index_mapper::IndexStats,
+    pub inner_stats: InnerIndexStats,
 }
+
+pub use index_mapper::{IndexStats as InnerIndexStats, IndexUid};
 
 /// These structure are not meant to be exposed to the end user, if needed, use the meilisearch-types::webhooks structure instead.
 /// /!\ Everytime you deserialize this structure you should fill the cli_webhook later on with the `with_cli` method. /!\

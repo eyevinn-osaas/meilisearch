@@ -1,13 +1,13 @@
 use std::fmt::Display;
 
+use http_client::reqwest::StatusCode;
 use meilisearch_types::batches::BatchId;
-use meilisearch_types::error::{Code, ErrorCode};
+use meilisearch_types::error::{AuthenticationError, Code, ErrorCode};
 use meilisearch_types::milli::index::RollbackOutcome;
 use meilisearch_types::milli::DocumentId;
-use meilisearch_types::tasks::network::ReceiveTaskError;
+use meilisearch_types::tasks::network::{ReceiveImportFinishedError, ReceiveTaskError};
 use meilisearch_types::tasks::{Kind, Status};
 use meilisearch_types::{heed, milli};
-use reqwest::StatusCode;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -52,10 +52,10 @@ impl From<DateField> for Code {
 #[allow(clippy::large_enum_variant)]
 #[derive(Error, Debug)]
 pub enum Error {
+    #[error("{0}")]
+    AuthenticationError(AuthenticationError),
     #[error("{1}")]
     WithCustomErrorCode(Code, Box<Self>),
-    #[error("Received bad task id: {received} should be >= to {expected}.")]
-    BadTaskId { received: TaskId, expected: TaskId },
     #[error("Index `{0}` not found.")]
     IndexNotFound(String),
     #[error("Index `{0}` already exists.")]
@@ -118,6 +118,11 @@ pub enum Error {
         "{index_uid} is not a valid index uid. Index uid can be an integer or a string containing only alphanumeric characters, hyphens (-) and underscores (_), and can not be more than 400 bytes."
     )]
     InvalidIndexUid { index_uid: String },
+    #[error(
+        "Expected DSR-specific uid `{}`, got `{index_uid}`",
+        meilisearch_types::index_uid::DsrIndex::dsr_uid()
+    )]
+    ExpectedDsrUid { index_uid: String },
     #[error("Task `{0}` not found.")]
     TaskNotFound(TaskId),
     #[error("Task `{0}` does not contain any documents. Only `documentAdditionOrUpdate` tasks with the statuses `enqueued` or `processing` contain documents")]
@@ -134,7 +139,7 @@ pub enum Error {
     #[error("S3 error: status: {status}, body: {body}")]
     S3Error { status: StatusCode, body: String },
     #[error("S3 HTTP error: {0}")]
-    S3HttpError(reqwest::Error),
+    S3HttpError(http_client::reqwest::Error),
     #[error("S3 XML error: {0}")]
     S3XmlError(Box<dyn std::error::Error + Send + Sync>),
     #[error("S3 bucket error: {0}")]
@@ -165,8 +170,8 @@ pub enum Error {
     // Irrecoverable errors:
     #[error(transparent)]
     CreateBatch(Box<Self>),
-    #[error("Corrupted task queue.")]
-    CorruptedTaskQueue,
+    #[error("Corrupted task queue in {file}: {message}.")]
+    CorruptedTaskQueue { file: &'static str, message: String },
     #[error(transparent)]
     DatabaseUpgrade(Box<Self>),
     #[error(transparent)]
@@ -200,8 +205,12 @@ pub enum Error {
     NetworkVersionMismatch { network_task: Uuid, import_task: Uuid },
     #[error("The import task emanates from an unknown remote `{0}`")]
     ImportTaskUnknownRemote(String),
+    #[error("The finished import notification emanates from an unknown remote `{0}`")]
+    ReceiveImportFinishedUnknownRemote(String),
     #[error("The import task with key `{0}` was already received")]
     ImportTaskAlreadyReceived(DocumentId),
+    #[error("Invalid remote url `{url}`: {cause}")]
+    InvalidRemoteUrl { url: String, cause: String },
     #[error("{action} requires the Enterprise Edition")]
     RequiresEnterpriseEdition { action: &'static str },
 
@@ -225,7 +234,6 @@ impl Error {
         match self {
             Error::IndexNotFound(_)
             | Error::WithCustomErrorCode(_, _)
-            | Error::BadTaskId { .. }
             | Error::IndexAlreadyExists(_)
             | Error::SwapDuplicateIndexFound(_)
             | Error::SwapDuplicateIndexesFound(_)
@@ -242,6 +250,7 @@ impl Error {
             | Error::InvalidTaskTypes { .. }
             | Error::InvalidTaskCanceledBy { .. }
             | Error::InvalidIndexUid { .. }
+            | Error::ExpectedDsrUid { .. }
             | Error::TaskNotFound(_)
             | Error::TaskFileNotFound(_)
             | Error::BatchNotFound(_)
@@ -269,15 +278,18 @@ impl Error {
             | Error::RequiresEnterpriseEdition { .. }
             | Error::Anyhow(_) => true,
             Error::CreateBatch(_)
-            | Error::CorruptedTaskQueue
+            | Error::CorruptedTaskQueue { .. }
             | Error::DatabaseUpgrade(_)
             | Error::UnrecoverableError(_)
             | Error::IndexSchedulerVersionMismatch { .. }
             | Error::IndexVersionMismatch { .. }
             | Error::RollbackFailed { .. }
+            | Error::ReceiveImportFinishedUnknownRemote(_)
+            | Error::InvalidRemoteUrl { .. }
             | Error::HeedTransaction(_) => false,
             #[cfg(test)]
             Error::PlannedFailure => false,
+            Error::AuthenticationError(_) => false,
         }
     }
 
@@ -304,7 +316,6 @@ impl ErrorCode for Error {
     fn error_code(&self) -> Code {
         match self {
             Error::WithCustomErrorCode(code, _) => *code,
-            Error::BadTaskId { .. } => Code::BadRequest,
             Error::IndexNotFound(_) => Code::IndexNotFound,
             Error::IndexAlreadyExists(_) => Code::IndexAlreadyExists,
             Error::SwapDuplicateIndexesFound(_) => Code::InvalidSwapDuplicateIndexFound,
@@ -319,7 +330,7 @@ impl ErrorCode for Error {
             Error::InvalidTaskStatuses { .. } => Code::InvalidTaskStatuses,
             Error::InvalidTaskTypes { .. } => Code::InvalidTaskTypes,
             Error::InvalidTaskCanceledBy { .. } => Code::InvalidTaskCanceledBy,
-            Error::InvalidIndexUid { .. } => Code::InvalidIndexUid,
+            Error::InvalidIndexUid { .. } | Error::ExpectedDsrUid { .. } => Code::InvalidIndexUid,
             Error::TaskNotFound(_) => Code::TaskNotFound,
             Error::TaskFileNotFound(_) => Code::TaskFileNotFound,
             Error::BatchNotFound(_) => Code::BatchNotFound,
@@ -330,6 +341,10 @@ impl ErrorCode for Error {
             Error::NetworkVersionMismatch { .. } => Code::NetworkVersionMismatch,
             Error::ImportTaskAlreadyReceived(_) => Code::ImportTaskAlreadyReceived,
             Error::ImportTaskUnknownRemote(_) => Code::ImportTaskUnknownRemote,
+            Error::InvalidRemoteUrl { .. } => Code::InvalidNetworkRemotes,
+            Error::ReceiveImportFinishedUnknownRemote(_) => {
+                Code::ReceiveImportFinishedUnknownRemote
+            }
             Error::RequiresEnterpriseEdition { .. } => Code::RequiresEnterpriseEdition,
             Error::S3Error { status, .. } if status.is_client_error() => {
                 Code::InvalidS3SnapshotRequest
@@ -351,7 +366,7 @@ impl ErrorCode for Error {
 
             // Irrecoverable errors
             Error::Anyhow(_) => Code::Internal,
-            Error::CorruptedTaskQueue => Code::Internal,
+            Error::CorruptedTaskQueue { .. } => Code::Internal,
             Error::CorruptedDump => Code::Internal,
             Error::DatabaseUpgrade(_) => Code::Internal,
             Error::Export(_) => Code::Internal,
@@ -360,6 +375,7 @@ impl ErrorCode for Error {
             Error::IndexSchedulerVersionMismatch { .. } => Code::Internal,
             Error::IndexVersionMismatch { .. } => Code::Internal,
             Error::CreateBatch(_) => Code::Internal,
+            Error::AuthenticationError(e) => e.error_code(),
 
             // This one should never be seen by the end user
             Error::AbortedTask => Code::Internal,
@@ -375,6 +391,16 @@ impl From<ReceiveTaskError> for Error {
         match value {
             ReceiveTaskError::UnknownRemote(unknown) => Error::ImportTaskUnknownRemote(unknown),
             ReceiveTaskError::DuplicateTask(dup) => Error::ImportTaskAlreadyReceived(dup),
+        }
+    }
+}
+
+impl From<ReceiveImportFinishedError> for Error {
+    fn from(value: ReceiveImportFinishedError) -> Self {
+        match value {
+            ReceiveImportFinishedError::UnknownRemote(unknown) => {
+                Error::ReceiveImportFinishedUnknownRemote(unknown)
+            }
         }
     }
 }

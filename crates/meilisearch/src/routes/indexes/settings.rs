@@ -6,20 +6,19 @@ use meilisearch_types::deserr::DeserrJsonError;
 use meilisearch_types::error::ResponseError;
 use meilisearch_types::index_uid::IndexUid;
 use meilisearch_types::milli::update::Setting;
+use meilisearch_types::network::route;
 use meilisearch_types::settings::{
     settings, ChatSettings, SecretPolicy, SettingEmbeddingSettings, Settings, Unchecked,
 };
 use meilisearch_types::tasks::KindWithContent;
 use tracing::debug;
-use utoipa::OpenApi;
 
 use super::settings_analytics::*;
 use crate::analytics::Analytics;
 use crate::extractors::authentication::policies::*;
 use crate::extractors::authentication::GuardedData;
-use crate::proxy::{proxy, task_network_and_check_leader_and_version, Body};
-use crate::routes::{get_task_id, is_dry_run, SummarizedTaskView};
-use crate::Opt;
+use crate::proxy::{proxy, task_network_and_check_leader_and_version, Body, OverrideEndpoint};
+use crate::routes::SummarizedTaskView;
 
 /// This macro generates the routes for the settings.
 ///
@@ -28,7 +27,7 @@ use crate::Opt;
 ///
 /// It also generates a `configure` function that configures the routes for the settings.
 macro_rules! make_setting_routes {
-    ($({route: $route:literal, update_verb: $update_verb:ident, value_type: $type:ty, err_type: $err_ty:ty, attr: $attr:ident, camelcase_attr: $camelcase_attr:literal, analytics: $analytics:ident},)*) => {
+    ($({route: $route:literal, update_verb: $update_verb:ident, value_type: $type:ty, err_type: $err_ty:ty, attr: $attr:ident, camelcase_attr: $camelcase_attr:literal, body_example: $body_example:expr, analytics: $analytics:ident},)*) => {
         const _: fn(&meilisearch_types::settings::Settings<meilisearch_types::settings::Unchecked>) = |s| {
             // This pattern match will fail at compile time if any field in Settings is not listed in the macro
             match *s {
@@ -36,31 +35,23 @@ macro_rules! make_setting_routes {
             }
         };
         $(
-            make_setting_route!($route, $update_verb, $type, $err_ty, $attr, $camelcase_attr, $analytics);
+            make_setting_route!($route, $update_verb, $type, $err_ty, $attr, $camelcase_attr, $body_example, $analytics);
         )*
 
-        #[derive(OpenApi)]
-        #[openapi(
-            paths(update_all, get_all, delete_all, $( $attr::get, $attr::update, $attr::delete,)*),
+        #[routes::routes(
+            routes(
+                "" => [patch(update_all), get(get_all), delete(delete_all)],
+                $( $route => [get($attr::get), $update_verb($attr::update), delete($attr::delete)]),*
+            ),
+            tag = "Settings",
             tags(
                 (
                     name = "Settings",
-                    description = "Use the /settings route to customize search settings for a given index. You can either modify all index settings at once using the update settings endpoint, or use a child route to configure a single setting.",
-                    external_docs(url = "https://www.meilisearch.com/docs/reference/api/settings"),
+                    description = "Configure search and index behavior. Update all settings at once via PATCH /indexes/{indexUid}/settings, or use a sub-route to get, update, or reset a single setting.",
                 ),
             ),
         )]
         pub struct SettingsApi;
-
-        pub fn configure(cfg: &mut web::ServiceConfig) {
-            use crate::extractors::sequential_extractor::SeqHandler;
-            cfg.service(
-                web::resource("")
-                .route(web::patch().to(SeqHandler(update_all)))
-                .route(web::get().to(SeqHandler(get_all)))
-                .route(web::delete().to(SeqHandler(delete_all))))
-                $(.service($attr::resources()))*;
-        }
 
         pub const ALL_SETTINGS_NAMES: &[&str] = &[$(stringify!($attr)),*];
     };
@@ -68,7 +59,7 @@ macro_rules! make_setting_routes {
 
 #[macro_export]
 macro_rules! make_setting_route {
-    ($route:literal, $update_verb:ident, $type:ty, $err_type:ty, $attr:ident, $camelcase_attr:literal, $analytics:ident) => {
+    ($route:literal, $update_verb:ident, $type:ty, $err_type:ty, $attr:ident, $camelcase_attr:literal, $body_example:expr, $analytics:ident) => {
         pub mod $attr {
             use actix_web::web::Data;
             use actix_web::{web, HttpRequest, HttpResponse, Resource};
@@ -82,23 +73,18 @@ macro_rules! make_setting_route {
             use $crate::extractors::authentication::policies::*;
             use $crate::extractors::authentication::GuardedData;
             use $crate::extractors::sequential_extractor::SeqHandler;
-            use $crate::Opt;
             use $crate::routes::SummarizedTaskView;
             #[allow(unused_imports)]
             use super::*;
 
-            #[utoipa::path(
-                delete,
-                path = concat!("{indexUid}/settings", $route),
-                tag = "Settings",
+            #[routes::path(
                 security(("Bearer" = ["settings.update", "settings.*", "*"])),
                 operation_id = concat!("delete", $camelcase_attr),
                 summary = concat!("Reset ", $camelcase_attr),
-                description = concat!("Reset an index's ", $camelcase_attr, " to its default value"),
-                params(("indexUid", example = "movies", description = "Index Unique Identifier", nullable = false)),
-                request_body = $type,
+                description = concat!("Resets the `", $camelcase_attr, "` setting to its default value."),
+                params(("index_uid" = String, example = "movies", description = "Unique identifier of the index.", nullable = false)),
                 responses(
-                    (status = 200, description = "Task successfully enqueued", body = SummarizedTaskView, content_type = "application/json", example = json!(
+                    (status = 202, description = "Task successfully enqueued.", body = SummarizedTaskView, content_type = "application/json", example = json!(
                         {
                             "taskUid": 147,
                             "indexUid": "movies",
@@ -107,12 +93,20 @@ macro_rules! make_setting_route {
                             "enqueuedAt": "2024-08-08T17:05:55.791772Z"
                         }
                     )),
-                    (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+                    (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
                         {
                             "message": "The Authorization header is missing. It must use the bearer authorization method.",
                             "code": "missing_authorization_header",
                             "type": "auth",
                             "link": "https://docs.meilisearch.com/errors#missing_authorization_header"
+                        }
+                    )),
+                    (status = 404, description = "Index not found.", body = ResponseError, content_type = "application/json", example = json!(
+                        {
+                            "message": "Index `movies` not found.",
+                            "code": "index_not_found",
+                            "type": "invalid_request",
+                            "link": "https://docs.meilisearch.com/errors#index_not_found"
                         }
                     )),
                 )
@@ -124,31 +118,33 @@ macro_rules! make_setting_route {
                 >,
                 index_uid: web::Path<String>,
                 req: HttpRequest,
-                opt: web::Data<Opt>,
             ) -> Result<HttpResponse, ResponseError> {
                 let index_uid = IndexUid::try_from(index_uid.into_inner())?;
 
                 let new_settings = Settings { $attr: Setting::Reset.into(), ..Default::default() };
 
-                let task = register_new_settings(new_settings, true, index_scheduler, &req, index_uid, opt).await?;
+                let task = register_new_settings(new_settings, true, index_scheduler, &req, index_uid).await?;
 
                 debug!(returns = ?task, "Delete settings");
                 Ok(HttpResponse::Accepted().json(task))
             }
 
 
-            #[utoipa::path(
-                $update_verb,
-                path = concat!("{indexUid}/settings", $route),
-                tag = "Settings",
+            #[routes::path(
                 security(("Bearer" = ["settings.update", "settings.*", "*"])),
                 operation_id = concat!(stringify!($update_verb), $camelcase_attr),
                 summary = concat!("Update ", $camelcase_attr),
-                description = concat!("Update an index's user defined ", $camelcase_attr),
-                params(("indexUid", example = "movies", description = "Index Unique Identifier", nullable = false)),
-                request_body = $type,
+                // The operation description says what the route does; what to
+                // send, and how to reset, belongs to the request body below.
+                description = concat!("Updates the `", $camelcase_attr, "` setting for the index."),
+                params(("index_uid" = String, example = "movies", description = "Unique identifier of the index.", nullable = false)),
+                request_body(
+                    content = $type,
+                    description = concat!("The new value for the `", $camelcase_attr, "` setting. Send `null` to reset it to its default value."),
+                    example = $body_example,
+                ),
                 responses(
-                    (status = 200, description = "Task successfully enqueued", body = SummarizedTaskView, content_type = "application/json", example = json!(
+                    (status = 202, description = "Task successfully enqueued.", body = SummarizedTaskView, content_type = "application/json", example = json!(
                         {
                             "taskUid": 147,
                             "indexUid": "movies",
@@ -157,12 +153,20 @@ macro_rules! make_setting_route {
                             "enqueuedAt": "2024-08-08T17:05:55.791772Z"
                         }
                     )),
-                    (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+                    (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
                         {
                             "message": "The Authorization header is missing. It must use the bearer authorization method.",
                             "code": "missing_authorization_header",
                             "type": "auth",
                             "link": "https://docs.meilisearch.com/errors#missing_authorization_header"
+                        }
+                    )),
+                    (status = 404, description = "Index not found.", body = ResponseError, content_type = "application/json", example = json!(
+                        {
+                            "message": "Index `movies` not found.",
+                            "code": "index_not_found",
+                            "type": "invalid_request",
+                            "link": "https://docs.meilisearch.com/errors#index_not_found"
                         }
                     )),
                 )
@@ -175,7 +179,6 @@ macro_rules! make_setting_route {
                 index_uid: actix_web::web::Path<String>,
                 body: deserr::actix_web::AwebJson<Option<$type>, $err_type>,
                 req: HttpRequest,
-                opt: web::Data<Opt>,
                 analytics: web::Data<Analytics>,
             ) -> std::result::Result<HttpResponse, ResponseError> {
                 let index_uid = IndexUid::try_from(index_uid.into_inner())?;
@@ -197,32 +200,37 @@ macro_rules! make_setting_route {
                     ..Default::default()
                 };
 
-                let task = register_new_settings(new_settings, false, index_scheduler, &req, index_uid, opt).await?;
+                let task = register_new_settings(new_settings, false, index_scheduler, &req, index_uid).await?;
 
                 debug!(returns = ?task, "Update settings");
                 Ok(HttpResponse::Accepted().json(task))
             }
 
 
-            #[utoipa::path(
-                get,
-                path = concat!("{indexUid}/settings", $route),
-                tag = "Settings",
+            #[routes::path(
                 summary = concat!("Get ", $camelcase_attr),
-                description = concat!("Get an user defined ", $camelcase_attr),
+                description = concat!("Returns the current value of the `", $camelcase_attr, "` setting for the index."),
                 security(("Bearer" = ["settings.get", "settings.*", "*"])),
                 operation_id = concat!("get", $camelcase_attr),
-                params(("indexUid", example = "movies", description = "Index Unique Identifier", nullable = false)),
+                params(("index_uid" = String, example = "movies", description = "Unique identifier of the index.", nullable = false)),
                 responses(
-                    (status = 200, description = concat!($camelcase_attr, " is returned"), body = $type, content_type = "application/json", example = json!(
+                    (status = 200, description = concat!("Returns the current value of the `", $camelcase_attr, "` setting."), body = $type, content_type = "application/json", example = json!(
                         <$type>::default()
                     )),
-                    (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+                    (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
                         {
                             "message": "The Authorization header is missing. It must use the bearer authorization method.",
                             "code": "missing_authorization_header",
                             "type": "auth",
                             "link": "https://docs.meilisearch.com/errors#missing_authorization_header"
+                        }
+                    )),
+                    (status = 404, description = "Index not found.", body = ResponseError, content_type = "application/json", example = json!(
+                        {
+                            "message": "Index `movies` not found.",
+                            "code": "index_not_found",
+                            "type": "invalid_request",
+                            "link": "https://docs.meilisearch.com/errors#index_not_found"
                         }
                     )),
                 )
@@ -236,7 +244,8 @@ macro_rules! make_setting_route {
             ) -> std::result::Result<HttpResponse, ResponseError> {
                 let index_uid = IndexUid::try_from(index_uid.into_inner())?;
 
-                let index = index_scheduler.index(&index_uid)?;
+                let auth_filter = index_scheduler.filters();
+                let index = index_scheduler.user_index(&index_uid, auth_filter)?;
                 let rtxn = index.read_txn()?;
                 let settings = settings(&index, &rtxn, meilisearch_types::settings::SecretPolicy::HideSecrets)?;
 
@@ -265,6 +274,7 @@ make_setting_routes!(
         >,
         attr: filterable_attributes,
         camelcase_attr: "filterableAttributes",
+        body_example: json!(["genres", "director", {"attributePatterns": ["*_ratings"], "features": {"facetSearch": false, "filter": {"equality": true, "comparison": true}}}]),
         analytics: FilterableAttributesAnalytics
     },
     {
@@ -276,6 +286,7 @@ make_setting_routes!(
         >,
         attr: sortable_attributes,
         camelcase_attr: "sortableAttributes",
+        body_example: json!(["release_date", "rating"]),
         analytics: SortableAttributesAnalytics
     },
     {
@@ -287,6 +298,7 @@ make_setting_routes!(
         >,
         attr: displayed_attributes,
         camelcase_attr: "displayedAttributes",
+        body_example: json!(["title", "overview", "genres", "release_date"]),
         analytics: DisplayedAttributesAnalytics
     },
     {
@@ -298,6 +310,7 @@ make_setting_routes!(
         >,
         attr: typo_tolerance,
         camelcase_attr: "typoTolerance",
+        body_example: json!({"enabled": true, "minWordSizeForTypos": {"oneTypo": 5, "twoTypos": 9}, "disableOnWords": ["Star"], "disableOnAttributes": ["title"]}),
         analytics: TypoToleranceAnalytics
     },
     {
@@ -309,6 +322,7 @@ make_setting_routes!(
         >,
         attr: searchable_attributes,
         camelcase_attr: "searchableAttributes",
+        body_example: json!(["title", "overview", "genres"]),
         analytics: SearchableAttributesAnalytics
     },
     {
@@ -320,6 +334,7 @@ make_setting_routes!(
         >,
         attr: stop_words,
         camelcase_attr: "stopWords",
+        body_example: json!(["of", "the", "to"]),
         analytics: StopWordsAnalytics
     },
     {
@@ -331,6 +346,7 @@ make_setting_routes!(
         >,
         attr: non_separator_tokens,
         camelcase_attr: "nonSeparatorTokens",
+        body_example: json!(["@", "#"]),
         analytics: NonSeparatorTokensAnalytics
     },
     {
@@ -342,6 +358,7 @@ make_setting_routes!(
         >,
         attr: separator_tokens,
         camelcase_attr: "separatorTokens",
+        body_example: json!(["|", "&"]),
         analytics: SeparatorTokensAnalytics
     },
     {
@@ -353,6 +370,7 @@ make_setting_routes!(
         >,
         attr: dictionary,
         camelcase_attr: "dictionary",
+        body_example: json!(["J. R. R.", "W. E. B."]),
         analytics: DictionaryAnalytics
     },
     {
@@ -364,6 +382,7 @@ make_setting_routes!(
         >,
         attr: synonyms,
         camelcase_attr: "synonyms",
+        body_example: json!({"wolverine": ["xmen", "logan"], "logan": ["wolverine"]}),
         analytics: SynonymsAnalytics
     },
     {
@@ -375,6 +394,7 @@ make_setting_routes!(
         >,
         attr: distinct_attribute,
         camelcase_attr: "distinctAttribute",
+        body_example: json!("movie_id"),
         analytics: DistinctAttributeAnalytics
     },
     {
@@ -386,6 +406,7 @@ make_setting_routes!(
         >,
         attr: proximity_precision,
         camelcase_attr: "proximityPrecision",
+        body_example: json!("byAttribute"),
         analytics: ProximityPrecisionAnalytics
     },
     {
@@ -397,6 +418,7 @@ make_setting_routes!(
         >,
         attr: localized_attributes,
         camelcase_attr: "localizedAttributes",
+        body_example: json!([{"attributePatterns": ["*_ja"], "locales": ["jpn"]}]),
         analytics: LocalesAnalytics
     },
     {
@@ -408,6 +430,7 @@ make_setting_routes!(
         >,
         attr: ranking_rules,
         camelcase_attr: "rankingRules",
+        body_example: json!(["words", "typo", "proximity", "attribute", "sort", "exactness"]),
         analytics: RankingRulesAnalytics
     },
     {
@@ -419,6 +442,7 @@ make_setting_routes!(
         >,
         attr: faceting,
         camelcase_attr: "faceting",
+        body_example: json!({"maxValuesPerFacet": 200, "sortFacetValuesBy": {"*": "alpha"}}),
         analytics: FacetingAnalytics
     },
     {
@@ -430,6 +454,7 @@ make_setting_routes!(
         >,
         attr: pagination,
         camelcase_attr: "pagination",
+        body_example: json!({"maxTotalHits": 2000}),
         analytics: PaginationAnalytics
     },
     {
@@ -441,6 +466,7 @@ make_setting_routes!(
         >,
         attr: embedders,
         camelcase_attr: "embedders",
+        body_example: json!({"default": {"source": "openAi", "apiKey": "OPENAI_API_KEY", "model": "text-embedding-3-small", "documentTemplate": "{{doc.title}}"}}),
         analytics: EmbeddersAnalytics
     },
     {
@@ -452,6 +478,7 @@ make_setting_routes!(
         >,
         attr: search_cutoff_ms,
         camelcase_attr: "searchCutoffMs",
+        body_example: json!(150),
         analytics: SearchCutoffMsAnalytics
     },
     {
@@ -463,6 +490,7 @@ make_setting_routes!(
         >,
         attr: facet_search,
         camelcase_attr: "facetSearch",
+        body_example: json!(true),
         analytics: FacetSearchAnalytics
     },
     {
@@ -474,6 +502,7 @@ make_setting_routes!(
         >,
         attr: prefix_search,
         camelcase_attr: "prefixSearch",
+        body_example: json!("indexingTime"),
         analytics: PrefixSearchAnalytics
     },
     {
@@ -485,30 +514,31 @@ make_setting_routes!(
         >,
         attr: chat,
         camelcase_attr: "chat",
+        body_example: json!({"description": "A movie database", "documentTemplate": "{{doc.title}}"}),
         analytics: ChatAnalytics
     },
     {
-        route: "/vector-store",
-        update_verb: patch,
-        value_type: meilisearch_types::milli::vector::VectorStoreBackend,
+        route: "/foreign-keys",
+        update_verb: put,
+        value_type: Vec<meilisearch_types::milli::ForeignKey>,
         err_type: meilisearch_types::deserr::DeserrJsonError<
-            meilisearch_types::error::deserr_codes::InvalidSettingsVectorStore,
+            meilisearch_types::error::deserr_codes::InvalidSettingsForeignKeys,
         >,
-        attr: vector_store,
-        camelcase_attr: "vectorStore",
-        analytics: VectorStoreAnalytics
+        attr: foreign_keys,
+        camelcase_attr: "foreignKeys",
+        body_example: json!([{"foreignIndexUid": "directors", "fieldName": "director_id"}]),
+        analytics: ForeignKeysAnalytics
     },
 );
 
-#[utoipa::path(
-    patch,
-    path = "{indexUid}/settings",
-    tag = "Settings",
+#[routes::path(
+    summary = "Update all settings",
+    description = "Updates one or more settings for the index. Only the fields sent in the body are changed. Pass null for a setting to reset it to its default. If the index does not exist, it is created.\n\nSee also: [Configuring index settings on the Cloud](https://www.meilisearch.com/docs/learn/configuration/configuring_index_settings).",
     security(("Bearer" = ["settings.update", "settings.*", "*"])),
-    params(("indexUid", example = "movies", description = "Index Unique Identifier", nullable = false)),
-    request_body = Settings<Unchecked>,
+    params(("index_uid" = String, example = "movies", description = "Unique identifier of the index.", nullable = false)),
+    request_body(content = Settings<Unchecked>),
     responses(
-        (status = 200, description = "Task successfully enqueued", body = SummarizedTaskView, content_type = "application/json", example = json!(
+        (status = 202, description = "Task successfully enqueued.", body = SummarizedTaskView, content_type = "application/json", example = json!(
             {
                 "taskUid": 147,
                 "indexUid": "movies",
@@ -517,7 +547,7 @@ make_setting_routes!(
                 "enqueuedAt": "2024-08-08T17:05:55.791772Z"
             }
         )),
-        (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "The Authorization header is missing. It must use the bearer authorization method.",
                 "code": "missing_authorization_header",
@@ -525,20 +555,30 @@ make_setting_routes!(
                 "link": "https://docs.meilisearch.com/errors#missing_authorization_header"
             }
         )),
+        (status = 404, description = "Index not found.", body = ResponseError, content_type = "application/json", example = json!(
+            {
+                "message": "Index `movies` not found.",
+                "code": "index_not_found",
+                "type": "invalid_request",
+                "link": "https://docs.meilisearch.com/errors#index_not_found"
+            }
+        )),
     )
 )]
 /// Update settings
 ///
-/// Update the settings of an index.
-/// Passing null to an index setting will reset it to its default value.
-/// Updates in the settings route are partial. This means that any parameters not provided in the body will be left unchanged.
-/// If the provided index does not exist, it will be created.
+/// Update the settings of an index. Updates are partial: only the fields you send are changed.
+///
+/// Passing `null` for a setting will reset it to its default.
+///
+/// If the index does not exist, it will be created.
+///
+/// See also: [Configuring index settings on the Cloud](https://www.meilisearch.com/docs/learn/configuration/configuring_index_settings).
 pub async fn update_all(
     index_scheduler: GuardedData<ActionPolicy<{ actions::SETTINGS_UPDATE }>, Data<IndexScheduler>>,
     index_uid: web::Path<String>,
     body: AwebJson<Settings<Unchecked>, DeserrJsonError>,
     req: HttpRequest,
-    opt: Data<Opt>,
     analytics: Data<Analytics>,
 ) -> Result<HttpResponse, ResponseError> {
     let index_uid = IndexUid::try_from(index_uid.into_inner())?;
@@ -561,6 +601,7 @@ pub async fn update_all(
             filterable_attributes: FilterableAttributesAnalytics::new(
                 new_settings.filterable_attributes.as_ref().set(),
             ),
+            foreign_keys: ForeignKeysAnalytics::new(new_settings.foreign_keys.as_ref().set()),
             distinct_attribute: DistinctAttributeAnalytics::new(
                 new_settings.distinct_attribute.as_ref().set(),
             ),
@@ -587,13 +628,11 @@ pub async fn update_all(
             facet_search: FacetSearchAnalytics::new(new_settings.facet_search.as_ref().set()),
             prefix_search: PrefixSearchAnalytics::new(new_settings.prefix_search.as_ref().set()),
             chat: ChatAnalytics::new(new_settings.chat.as_ref().set()),
-            vector_store: VectorStoreAnalytics::new(new_settings.vector_store.as_ref().set()),
         },
         &req,
     );
 
-    let task =
-        register_new_settings(new_settings, false, index_scheduler, &req, index_uid, opt).await?;
+    let task = register_new_settings(new_settings, false, index_scheduler, &req, index_uid).await?;
 
     debug!(returns = ?task, "Update all settings");
     Ok(HttpResponse::Accepted().json(task))
@@ -605,7 +644,6 @@ async fn register_new_settings(
     index_scheduler: GuardedData<ActionPolicy<{ actions::SETTINGS_UPDATE }>, Data<IndexScheduler>>,
     req: &HttpRequest,
     index_uid: IndexUid,
-    opt: Data<Opt>,
 ) -> Result<SummarizedTaskView, ResponseError> {
     let network = index_scheduler.network();
     let task_network = task_network_and_check_leader_and_version(req, &network)?;
@@ -618,6 +656,8 @@ async fn register_new_settings(
     };
 
     let allow_index_creation = index_scheduler.filters().allow_index_creation(&index_uid);
+    let settings_path = route::settings_path(&index_uid).unwrap();
+
     let index_uid = IndexUid::try_from(index_uid.into_inner())?.into_inner();
     let task = KindWithContent::SettingsUpdate {
         index_uid: index_uid.clone(),
@@ -625,12 +665,9 @@ async fn register_new_settings(
         is_deletion,
         allow_index_creation,
     };
-    let uid = get_task_id(req, &opt)?;
-    let dry_run = is_dry_run(req, &opt)?;
-
     let scheduler = index_scheduler.clone();
     let mut task = tokio::task::spawn_blocking(move || {
-        scheduler.register_with_custom_metadata(task, uid, None, dry_run, task_network)
+        scheduler.register_with_custom_metadata(task, None, task_network)
     })
     .await??;
 
@@ -638,7 +675,13 @@ async fn register_new_settings(
         proxy(
             &index_scheduler,
             Some(&index_uid),
-            req,
+            // since we are sending a full settings object, we need to override the path and method to target the main settings route
+            &OverrideEndpoint::new(
+                req,
+                Some(settings_path),
+                Some(http_client::reqwest::Method::PATCH),
+                None,
+            ),
             task_network,
             network,
             Body::inline(new_settings),
@@ -650,17 +693,42 @@ async fn register_new_settings(
     Ok(task.into())
 }
 
-#[utoipa::path(
-    get,
-    path = "{indexUid}/settings",
-    tag = "Settings",
-    security(("Bearer" = ["settings.update", "settings.*", "*"])),
-    params(("indexUid", example = "movies", description = "Index Unique Identifier", nullable = false)),
+#[routes::path(
+    summary = "List all settings",
+    description = "Returns all settings of the index. Each setting is returned with its current value or the default if not set.",
+    security(("Bearer" = ["settings.get", "settings.*", "*"])),
+    params(("index_uid" = String, example = "movies", description = "Unique identifier of the index.", nullable = false)),
     responses(
-        (status = 200, description = "Settings are returned", body = Settings<Unchecked>, content_type = "application/json", example = json!(
-            Settings::<Unchecked>::default()
-        )),
-        (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 200, description = "Returns all settings with their current or default values. Same structure as the PATCH request body.", body = Settings<Unchecked>, content_type = "application/json", example = json!({
+            "displayedAttributes": ["id", "title", "description", "url"],
+            "searchableAttributes": ["title", "description"],
+            "filterableAttributes": ["release_date", "genre"],
+            "sortableAttributes": ["release_date"],
+            "rankingRules": ["words", "typo", "proximity", "attributeRank", "sort", "wordPosition", "exactness"],
+            "stopWords": ["the", "a"],
+            "nonSeparatorTokens": ["@", "#"],
+            "separatorTokens": ["|"],
+            "dictionary": ["J. R. R."],
+            "synonyms": { "phone": ["iPhone"] },
+            "distinctAttribute": null,
+            "typoTolerance": {
+                "enabled": true,
+                "minWordSizeForTypos": { "oneTypo": 5, "twoTypos": 9 },
+                "disableOnWords": [],
+                "disableOnAttributes": ["title"],
+                "disableOnNumbers": false
+            },
+            "faceting": { "maxValuesPerFacet": 100, "sortFacetValuesBy": { "genre": "count" } },
+            "pagination": { "maxTotalHits": 1000 },
+            "proximityPrecision": "byWord",
+            "embedders": { "default": { "source": "openAi", "model": "text-embedding-3-small", "documentTemplate": "{{doc.title}}: {{doc.overview}}" } },
+            "searchCutoffMs": null,
+            "localizedAttributes": [{ "locales": ["jpn"], "attributePatterns": ["*_ja"] }],
+            "facetSearch": true,
+            "prefixSearch": "indexingTime",
+            "chat": { "description": "A comprehensive movie database", "documentTemplateMaxBytes": 400, "searchParameters": { "limit": 20 } }
+        })),
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "The Authorization header is missing. It must use the bearer authorization method.",
                 "code": "missing_authorization_header",
@@ -668,18 +736,27 @@ async fn register_new_settings(
                 "link": "https://docs.meilisearch.com/errors#missing_authorization_header"
             }
         )),
+        (status = 404, description = "Index not found.", body = ResponseError, content_type = "application/json", example = json!(
+            {
+                "message": "Index `movies` not found.",
+                "code": "index_not_found",
+                "type": "invalid_request",
+                "link": "https://docs.meilisearch.com/errors#index_not_found"
+            }
+        )),
     )
 )]
-/// All settings
+/// List settings
 ///
-/// This route allows you to retrieve, configure, or reset all of an index's settings at once.
+/// Retrieve all settings of an index in a single request. Returns every configurable option and its current or default value.
 pub async fn get_all(
     index_scheduler: GuardedData<ActionPolicy<{ actions::SETTINGS_GET }>, Data<IndexScheduler>>,
     index_uid: web::Path<String>,
 ) -> Result<HttpResponse, ResponseError> {
     let index_uid = IndexUid::try_from(index_uid.into_inner())?;
 
-    let index = index_scheduler.index(&index_uid)?;
+    let auth_filter = index_scheduler.filters();
+    let index = index_scheduler.user_index(&index_uid, auth_filter)?;
     let rtxn = index.read_txn()?;
     let mut new_settings = settings(&index, &rtxn, SecretPolicy::HideSecrets)?;
 
@@ -689,22 +766,21 @@ pub async fn get_all(
         new_settings.chat = Setting::NotSet;
     }
 
-    if features.check_vector_store_setting("showing index `vectorStore` settings").is_err() {
-        new_settings.vector_store = Setting::NotSet;
+    if features.check_foreign_keys_setting("showing index `foreignKeys` settings").is_err() {
+        new_settings.foreign_keys = Setting::NotSet;
     }
 
     debug!(returns = ?new_settings, "Get all settings");
     Ok(HttpResponse::Ok().json(new_settings))
 }
 
-#[utoipa::path(
-    delete,
-    path = "{indexUid}/settings",
-    tag = "Settings",
+#[routes::path(
+    summary = "Reset all settings",
+    description = "Resets all settings of the index to their default values.",
     security(("Bearer" = ["settings.update", "settings.*", "*"])),
-    params(("indexUid", example = "movies", description = "Index Unique Identifier", nullable = false)),
+    params(("index_uid" = String, example = "movies", description = "Unique identifier of the index.", nullable = false)),
     responses(
-        (status = 200, description = "Task successfully enqueued", body = SummarizedTaskView, content_type = "application/json", example = json!(
+        (status = 202, description = "Task successfully enqueued.", body = SummarizedTaskView, content_type = "application/json", example = json!(
             {
                 "taskUid": 147,
                 "indexUid": "movies",
@@ -713,7 +789,7 @@ pub async fn get_all(
                 "enqueuedAt": "2024-08-08T17:05:55.791772Z"
             }
         )),
-        (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "The Authorization header is missing. It must use the bearer authorization method.",
                 "code": "missing_authorization_header",
@@ -721,23 +797,29 @@ pub async fn get_all(
                 "link": "https://docs.meilisearch.com/errors#missing_authorization_header"
             }
         )),
+        (status = 404, description = "Index not found.", body = ResponseError, content_type = "application/json", example = json!(
+            {
+                "message": "Index `movies` not found.",
+                "code": "index_not_found",
+                "type": "invalid_request",
+                "link": "https://docs.meilisearch.com/errors#index_not_found"
+            }
+        )),
     )
 )]
 /// Reset settings
 ///
-/// Reset all the settings of an index to their default value.
+/// Reset all settings of an index to their default values.
 pub async fn delete_all(
     index_scheduler: GuardedData<ActionPolicy<{ actions::SETTINGS_UPDATE }>, Data<IndexScheduler>>,
     index_uid: web::Path<String>,
     req: HttpRequest,
-    opt: web::Data<Opt>,
 ) -> Result<HttpResponse, ResponseError> {
     let index_uid = IndexUid::try_from(index_uid.into_inner())?;
 
     let new_settings = Settings::cleared().into_unchecked();
 
-    let task =
-        register_new_settings(new_settings, true, index_scheduler, &req, index_uid, opt).await?;
+    let task = register_new_settings(new_settings, true, index_scheduler, &req, index_uid).await?;
 
     debug!(returns = ?task, "Delete all settings");
     Ok(HttpResponse::Accepted().json(task))
@@ -782,8 +864,8 @@ fn validate_settings(
         features.check_chat_completions("setting `chat` in the index settings")?;
     }
 
-    if let Setting::Set(_) = &settings.vector_store {
-        features.check_vector_store_setting("setting `vectorStore` in the index settings")?;
+    if let Setting::Set(_) = &settings.foreign_keys {
+        features.check_foreign_keys_setting("setting `foreignKeys` in the index settings")?;
     }
 
     Ok(settings.validate()?)

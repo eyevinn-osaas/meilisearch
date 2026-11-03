@@ -22,8 +22,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use meilisearch_types::milli::progress::Progress;
+use meilisearch_types::milli::search::steps::TotalProcessingTimeStep;
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::RngExt as _;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::MeilisearchHttpError;
@@ -119,7 +121,7 @@ impl SearchQueue {
         metric_searches_waiting: Arc<AtomicUsize>,
     ) {
         let mut queue: Vec<oneshot::Sender<Permit>> = Default::default();
-        let mut rng: StdRng = StdRng::from_entropy();
+        let mut rng: StdRng = rand::make_rng();
         let mut searches_running: usize = 0;
         // By having a capacity of parallelism we ensure that every time a search finish it can release its RAM asap
         let (sender, mut search_finished) = mpsc::channel(parallelism.into());
@@ -132,7 +134,7 @@ impl SearchQueue {
                     searches_running = searches_running.saturating_sub(1);
                     if !queue.is_empty() {
                         // Can't panic: the queue wasn't empty thus the range isn't empty.
-                        let remove = rng.gen_range(0..queue.len());
+                        let remove = rng.random_range(0..queue.len());
                         let channel = queue.swap_remove(remove);
                         let _ = channel.send(Permit { sender: sender.clone() });
                     }
@@ -159,7 +161,7 @@ impl SearchQueue {
                         continue;
 
                     } else if queue.len() >= capacity {
-                        let remove = rng.gen_range(0..queue.len());
+                        let remove = rng.random_range(0..queue.len());
                         let thing = queue.swap_remove(remove); // this will drop the channel and notify the search that it won't be processed
                         drop(thing);
                     }
@@ -174,7 +176,11 @@ impl SearchQueue {
 
     /// Returns a search `Permit`.
     /// It should be dropped as soon as you've freed all the RAM associated with the search request being processed.
-    pub async fn try_get_search_permit(&self) -> Result<Permit, MeilisearchHttpError> {
+    pub async fn try_get_search_permit(
+        &self,
+        progress: &Progress,
+    ) -> Result<Permit, MeilisearchHttpError> {
+        let _step = progress.update_progress_scoped(TotalProcessingTimeStep::WaitInQueue);
         let now = std::time::Instant::now();
         let (sender, receiver) = oneshot::channel();
         self.sender.send(sender).await.map_err(|_| MeilisearchHttpError::SearchLimiterIsDown)?;

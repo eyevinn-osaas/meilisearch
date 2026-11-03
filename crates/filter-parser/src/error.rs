@@ -3,7 +3,7 @@ use std::fmt::Display;
 use nom::error::{self, ParseError};
 use nom::Parser;
 
-use crate::{IResult, Span};
+use crate::{IResult, OwnedSpan, Span};
 
 pub trait NomErrorExt<E> {
     fn is_failure(&self) -> bool;
@@ -33,26 +33,26 @@ impl<E> NomErrorExt<E> for nom::Err<E> {
 
 /// cut a parser and map the error
 pub fn cut_with_err<'a, O>(
-    mut parser: impl FnMut(Span<'a>) -> IResult<'a, O>,
-    mut with: impl FnMut(Error<'a>) -> Error<'a>,
-) -> impl FnMut(Span<'a>) -> IResult<'a, O> {
+    mut parser: impl FnMut(Span<'a>) -> IResult<O>,
+    mut with: impl FnMut(Error) -> Error,
+) -> impl FnMut(Span<'a>) -> IResult<O> {
     move |input| match parser.parse(input) {
         Err(nom::Err::Error(e)) => Err(nom::Err::Failure(with(e))),
         rest => rest,
     }
 }
 
-pub trait IResultExt<'a> {
-    fn map_cut(self, kind: ErrorKind<'a>) -> Self;
+pub trait IResultExt {
+    fn map_cut(self, kind: ErrorKind) -> Self;
 }
 
-impl<'a, T> IResultExt<'a> for IResult<'a, T> {
-    fn map_cut(self, kind: ErrorKind<'a>) -> Self {
-        self.map_err(move |e: nom::Err<Error<'a>>| {
+impl<'a, T> IResultExt for IResult<'a, T> {
+    fn map_cut(self, kind: ErrorKind) -> Self {
+        self.map_err(move |e: nom::Err<Error>| {
             let input = match e {
                 nom::Err::Incomplete(_) => return e,
-                nom::Err::Error(e) => *e.context(),
-                nom::Err::Failure(e) => *e.context(),
+                nom::Err::Error(e) => e.context().clone(),
+                nom::Err::Failure(e) => e.context().clone(),
             };
             Error::failure_from_kind(input, kind)
         })
@@ -60,9 +60,9 @@ impl<'a, T> IResultExt<'a> for IResult<'a, T> {
 }
 
 #[derive(Debug)]
-pub struct Error<'a> {
-    context: Span<'a>,
-    kind: ErrorKind<'a>,
+pub struct Error {
+    context: OwnedSpan,
+    kind: ErrorKind,
 }
 
 #[derive(Debug)]
@@ -72,8 +72,9 @@ pub enum ExpectedValueKind {
 }
 
 #[derive(Debug)]
-pub enum ErrorKind<'a> {
-    ReservedGeo(&'a str),
+pub enum ErrorKind {
+    Foreign,
+    ReservedGeo(&'static str),
     GeoRadius,
     GeoRadiusArgumentCount(usize),
     GeoBoundingBox,
@@ -93,6 +94,7 @@ pub enum ErrorKind<'a> {
     InvalidPrimary,
     InvalidEscapedNumber,
     ExpectedEof,
+    Incomplete(nom::Needed),
     ExpectedValue(ExpectedValueKind),
     MalformedValue,
     InOpeningBracket,
@@ -107,24 +109,24 @@ pub enum ErrorKind<'a> {
     External(String),
 }
 
-impl<'a> Error<'a> {
-    pub fn kind(&self) -> &ErrorKind<'a> {
+impl Error {
+    pub fn kind(&self) -> &ErrorKind {
         &self.kind
     }
 
-    pub fn context(&self) -> &Span<'a> {
+    pub fn context(&self) -> &OwnedSpan {
         &self.context
     }
 
-    pub fn new_from_kind(context: Span<'a>, kind: ErrorKind<'a>) -> Self {
+    pub fn new_from_kind(context: OwnedSpan, kind: ErrorKind) -> Self {
         Self { context, kind }
     }
 
-    pub fn failure_from_kind(context: Span<'a>, kind: ErrorKind<'a>) -> nom::Err<Self> {
+    pub fn failure_from_kind(context: OwnedSpan, kind: ErrorKind) -> nom::Err<Self> {
         nom::Err::Failure(Self::new_from_kind(context, kind))
     }
 
-    pub fn new_from_external(context: Span<'a>, error: impl std::error::Error) -> Self {
+    pub fn new_from_external(context: OwnedSpan, error: impl std::string::ToString) -> Self {
         Self::new_from_kind(context, ErrorKind::External(error.to_string()))
     }
 
@@ -136,26 +138,26 @@ impl<'a> Error<'a> {
     }
 }
 
-impl<'a> ParseError<Span<'a>> for Error<'a> {
-    fn from_error_kind(input: Span<'a>, kind: error::ErrorKind) -> Self {
+impl ParseError<Span<'_>> for Error {
+    fn from_error_kind(input: Span, kind: error::ErrorKind) -> Self {
         let kind = match kind {
             error::ErrorKind::Eof => ErrorKind::ExpectedEof,
             kind => ErrorKind::InternalError(kind),
         };
-        Self { context: input, kind }
+        Self { context: input.into(), kind }
     }
 
-    fn append(_input: Span<'a>, _kind: error::ErrorKind, other: Self) -> Self {
+    fn append(_input: Span, _kind: error::ErrorKind, other: Self) -> Self {
         other
     }
 
-    fn from_char(input: Span<'a>, c: char) -> Self {
-        Self { context: input, kind: ErrorKind::Char(c) }
+    fn from_char(input: Span, c: char) -> Self {
+        Self { context: input.into(), kind: ErrorKind::Char(c) }
     }
 }
 
-impl Display for Error<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let input = self.context.fragment();
         // When printing our error message we want to escape all `\n` to be sure we keep our format with the
         // first line being the diagnostic and the second line being the incriminated filter.
@@ -200,6 +202,9 @@ impl Display for Error<'_> {
             }
             ErrorKind::ExpectedEof => {
                 writeln!(f, "Found unexpected characters at the end of the filter: `{}`. You probably forgot an `OR` or an `AND` rule.", escaped_input)?
+            }
+            ErrorKind::Incomplete(needed) => {
+                writeln!(f, "The filter is incomplete and requires {needed:?} additional bytes to be parsed.")?
             }
             ErrorKind::GeoRadius => {
                 writeln!(f, "The `_geoRadius` filter must be in the form: `_geoRadius(latitude, longitude, radius, optionalResolution)`.")?
@@ -296,10 +301,31 @@ impl Display for Error<'_> {
                 "Encountered an internal `{:?}` error while parsing your filter. Please fill an issue", kind
             )?,
             ErrorKind::External(ref error) => writeln!(f, "{}", error)?,
+            ErrorKind::Foreign => writeln!(f, "Was expecting a field name and a condition inside `_foreign(..)` filter but instead found `{escaped_input}`.")?,
         }
-        let base_column = self.context.get_utf8_column();
-        let size = self.context.fragment().chars().count();
 
-        write!(f, "{}:{} {}", base_column, base_column + size, self.context.extra)
+        let span = self.context.as_span();
+        let line = span.location_line();
+        let original = self.context.original();
+        let fragment = self.context.fragment();
+
+        let original_is_multiline = (line > 1) || original.contains('\n');
+        if original_is_multiline {
+            write!(f, "{line}:")?;
+        }
+
+        let fragment_is_multiline = fragment.contains('\n');
+        let fragment_character_count = fragment.chars().count();
+        let fragment_is_multi_character = fragment_character_count > 1;
+
+        let column = span.get_utf8_column();
+        write!(f, "{column}")?;
+
+        if fragment_is_multi_character && !fragment_is_multiline {
+            // -1: fragment_character_count > 1
+            let end_column = fragment_character_count + column - 1;
+            write!(f, "-{end_column}")?;
+        }
+        write!(f, " `{original}`")
     }
 }

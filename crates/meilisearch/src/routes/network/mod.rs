@@ -1,29 +1,28 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use actix_web::web::{self, Data};
+use actix_web::web::{self, Data, Json};
 use actix_web::{HttpRequest, HttpResponse};
 use deserr::actix_web::AwebJson;
-use deserr::Deserr;
 use index_scheduler::IndexScheduler;
 use itertools::{EitherOrBoth, Itertools};
 use meilisearch_types::deserr::DeserrJsonError;
 use meilisearch_types::error::deserr_codes::{
     InvalidNetworkLeader, InvalidNetworkRemotes, InvalidNetworkSearchApiKey, InvalidNetworkSelf,
-    InvalidNetworkUrl, InvalidNetworkWriteApiKey,
+    InvalidNetworkShards, InvalidNetworkUrl, InvalidNetworkWriteApiKey,
 };
-use meilisearch_types::error::ResponseError;
+use meilisearch_types::error::{Code, ResponseError};
 use meilisearch_types::keys::actions;
 use meilisearch_types::milli::update::Setting;
-use meilisearch_types::network::{Network as DbNetwork, Remote as DbRemote};
+use meilisearch_types::network::{
+    route, Network as DbNetwork, Remote as DbRemote, Shard as DbShard,
+};
 use serde::Serialize;
 use tracing::debug;
-use utoipa::{OpenApi, ToSchema};
 
 use crate::analytics::{Aggregate, Analytics};
 use crate::error::MeilisearchHttpError;
 use crate::extractors::authentication::policies::ActionPolicy;
 use crate::extractors::authentication::GuardedData;
-use crate::extractors::sequential_extractor::SeqHandler;
 
 #[cfg(not(feature = "enterprise"))]
 mod community_edition;
@@ -35,37 +34,22 @@ use community_edition as current_edition;
 #[cfg(feature = "enterprise")]
 use enterprise_edition as current_edition;
 
-#[derive(OpenApi)]
-#[openapi(
-    paths(get_network, patch_network),
-    tags((
-        name = "Network",
-        description = "The `/network` route allows you to describe the topology of a network of Meilisearch instances.
-
-This route is **synchronous**. This means that no task object will be returned, and any change to the network will be made available immediately.",
-        external_docs(url = "https://www.meilisearch.com/docs/reference/api/network"),
-    )),
+#[routes::routes(
+    routes(
+        "" => [get(get_network), patch(patch_network)],
+        "/control" => post(post_network_change),
+    ),
+    tag = "Experimental features",
 )]
 pub struct NetworkApi;
 
-pub fn configure(cfg: &mut web::ServiceConfig) {
-    cfg.service(
-        web::resource("")
-            .route(web::get().to(get_network))
-            .route(web::patch().to(SeqHandler(patch_network))),
-    );
-}
-
 /// Get network topology
 ///
-/// Get a list of all Meilisearch instances currently known to this instance.
-#[utoipa::path(
-    get,
-    path = "",
-    tag = "Network",
+/// Return the list of Meilisearch instances currently known to this node (self and remotes).
+#[routes::path(
     security(("Bearer" = ["network.get", "*"])),
     responses(
-        (status = OK, description = "Known nodes are returned", body = Network, content_type = "application/json", example = json!(
+        (status = OK, description = "Known nodes are returned.", body = Network, content_type = "application/json", example = json!(
             {
             "self": "ms-0",
             "remotes": {
@@ -74,7 +58,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
                 "ms-2": Remote { url: Setting::Set("http://localhost:7702".into()), search_api_key: Setting::Set("bar".into()), write_api_key: Setting::Set("foo".into()) },
         }
     })),
-        (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "The Authorization header is missing. It must use the bearer authorization method.",
                 "code": "missing_authorization_header",
@@ -95,36 +79,84 @@ async fn get_network(
 }
 
 /// Configuration for a remote Meilisearch instance
-#[derive(Clone, Debug, Deserr, ToSchema, Serialize)]
-#[deserr(error = DeserrJsonError<InvalidNetworkRemotes>, rename_all = camelCase, deny_unknown_fields)]
-#[serde(rename_all = "camelCase")]
-#[schema(rename_all = "camelCase")]
+#[routes::request(proxied, override_error = DeserrJsonError<InvalidNetworkRemotes>)]
+#[derive(Clone, Debug)]
 pub struct Remote {
     /// URL of the remote instance
-    #[schema(value_type = Option<String>, example = "http://localhost:7700")]
-    #[deserr(default, error = DeserrJsonError<InvalidNetworkUrl>)]
-    #[serde(default)]
+    ///
+    /// - If the URL of the remote instance is resolving to a non-global IP, make sure that
+    ///   `--experimental-allowed-ip-networks` allows it. For details on how use this parameter,
+    ///   refer to [this documentation](https://www.meilisearch.com/docs/learn/self_hosted/configure_meilisearch_at_launch#allow-requests-to-private-networks).
+    #[request(default, error = DeserrJsonError<InvalidNetworkUrl>, schema_type = Option<String>, example = "http://localhost:7700")]
     pub url: Setting<String>,
     /// API key for search operations on this remote
-    #[schema(value_type = Option<String>, example = json!("XWnBI8QHUc-4IlqbKPLUDuhftNq19mQtjc6JvmivzJU"))]
-    #[deserr(default, error = DeserrJsonError<InvalidNetworkSearchApiKey>)]
-    #[serde(default)]
+    #[request(default, error = DeserrJsonError<InvalidNetworkSearchApiKey>, schema_type = Option<String>, example = json!("XWnBI8QHUc-4IlqbKPLUDuhftNq19mQtjc6JvmivzJU"))]
     pub search_api_key: Setting<String>,
     /// API key for write operations on this remote
-    #[schema(value_type = Option<String>, example = json!("XWnBI8QHUc-4IlqbKPLUDuhftNq19mQtjc6JvmivzJU"))]
-    #[deserr(default, error = DeserrJsonError<InvalidNetworkWriteApiKey>)]
-    #[serde(default)]
+    #[request(default, error = DeserrJsonError<InvalidNetworkWriteApiKey>, schema_type = Option<String>, example = json!("XWnBI8QHUc-4IlqbKPLUDuhftNq19mQtjc6JvmivzJU"))]
     pub write_api_key: Setting<String>,
 }
 
+/// Configuration for a named shard of the network
+///
+/// Documents are distributed among the various declared shards.
+/// Remotes own shards, meaning they own the documents that belong to these shards.
+#[routes::request(proxied, override_error = DeserrJsonError<InvalidNetworkShards>)]
+#[derive(Clone, Debug)]
+pub struct Shard {
+    /// List of remotes that own this shard.
+    ///
+    /// - The remotes must be part of the network's configuration
+    /// - Setting this to a non-`null` value will replace all existing remotes for this shard.
+    /// - `addRemotes` and `removeRemotes` are applied after `remotes` if multiple options are present.
+    #[request(default, error = DeserrJsonError<InvalidNetworkRemotes>)]
+    pub remotes: Option<BTreeSet<String>>,
+    /// Remotes to add to the list of owners of this shard.
+    ///
+    /// - The remotes must be part of the network's configuration
+    /// - Setting this to non-`null` will append the listed remotes to the list of owners of this shard.
+    /// - `remotes` is applied before `addRemotes`
+    /// - `removeRemotes` is applied after `addRemotes`
+    #[request(default, error = DeserrJsonError<InvalidNetworkRemotes>)]
+    pub add_remotes: Option<BTreeSet<String>>,
+    /// Remotes to remove from the list of owners of this shard.
+    ///
+    /// - The remotes may or may not be part of the network's configuration
+    /// - Setting this to non-`null` will remove the listed remotes from the list of owners of this shard.
+    /// - `remotes` and `addRemotes` are applied before `removeRemotes`
+    /// - Remotes removed from the configuration are automatically removed from all shards and it is not necessary
+    ///   to explicitly pass them as `removeRemotes`.
+    #[request(default, error = DeserrJsonError<InvalidNetworkRemotes>)]
+    pub remove_remotes: Option<BTreeSet<String>>,
+}
+
+impl Shard {
+    fn into_db_shard(self, old_remotes: BTreeSet<String>) -> DbShard {
+        let Shard { remotes: new_remotes, add_remotes, remove_remotes } = self;
+        let mut merged_remotes = match new_remotes {
+            Some(remotes) => remotes,
+            None => old_remotes,
+        };
+        if let Some(add_remotes) = add_remotes {
+            merged_remotes = &merged_remotes | &add_remotes;
+        }
+        if let Some(remove_remotes) = remove_remotes {
+            merged_remotes = &merged_remotes - &remove_remotes;
+        }
+        DbShard { remotes: merged_remotes }
+    }
+}
+
 /// Network topology configuration for distributed Meilisearch
-#[derive(Clone, Debug, Deserr, ToSchema, Serialize)]
-#[deserr(error = DeserrJsonError, rename_all = camelCase, deny_unknown_fields)]
-#[serde(rename_all = "camelCase")]
-#[schema(rename_all = "camelCase")]
+#[routes::request(proxied)]
+#[derive(Clone, Debug)]
 pub struct Network {
     /// Map of remote instance names to their configurations
-    #[schema(value_type = Option<BTreeMap<String, Remote>>, example = json!({
+    ///
+    /// - Pass `null` as a value for a remote to remove it from the configuration.
+    /// - Removing a remote will also remove it from all shards.
+    /// - Remotes that don't appear in this list will be unmodified by the network call.
+    #[request(default, error = DeserrJsonError<InvalidNetworkRemotes>, schema_type = Option<BTreeMap<String, Remote>>, example = json!({
         "ms-00": {
             "url": "http://localhost:7700"
         },
@@ -132,21 +164,36 @@ pub struct Network {
             "url": "http://localhost:7701"
         }
     }))]
-    #[deserr(default, error = DeserrJsonError<InvalidNetworkRemotes>)]
-    #[serde(default)]
     pub remotes: Setting<BTreeMap<String, Option<Remote>>>,
+    /// Map of shard names to their configurations.
+    ///
+    /// - Pass `null` as a value for a shard to remove it from the configuration.
+    /// - Shards that don't appear in this list will be unmodified by the network call.
+    #[request(default, error = DeserrJsonError<InvalidNetworkShards>, schema_type = Option<BTreeMap<String, Shard>>, example = json!({
+        "shard-00": {
+            "remotes": ["ms-00", "ms-01"]
+        }
+    }))]
+    pub shards: Setting<BTreeMap<String, Option<Shard>>>,
+    /// Previous shard configurations
+    ///
+    /// This field should not be passed by end-users. It is used in internal communications between Meilisearch instances
+    #[request(default, error = DeserrJsonError<InvalidNetworkShards>, schema_type = Option<BTreeMap<String, Shard>>, example = json!({
+        "shard-00": {
+            "remotes": ["ms-00", "ms-01"]
+        }
+    }))]
+    pub previous_shards: Setting<BTreeMap<String, Option<Shard>>>,
     /// Name of this instance in the network
-    #[schema(value_type = Option<String>, example = json!("ms-00"), rename = "self")]
-    #[serde(default, rename = "self")]
-    #[deserr(default, rename = "self", error = DeserrJsonError<InvalidNetworkSelf>)]
+    #[request(default, error = DeserrJsonError<InvalidNetworkSelf>, schema_type = Option<String>, example = json!("ms-00"), rename = "self")]
     pub local: Setting<String>,
     /// Name of the leader instance in the network
-    #[schema(value_type = Option<String>, example = json!("ms-00"))]
-    #[serde(default)]
-    #[deserr(default, error = DeserrJsonError<InvalidNetworkLeader>)]
+    #[request(default, error = DeserrJsonError<InvalidNetworkLeader>, schema_type = Option<String>, example = json!("ms-00"))]
     pub leader: Setting<String>,
-    /// Previous remote configurations (for rollback)
-    #[schema(value_type = Option<BTreeMap<String, Remote>>, example = json!({
+    /// Previous remote configurations
+    ///
+    /// This field should not be passed by end-users. It is used in internal communications between Meilisearch instances
+    #[request(default, error = DeserrJsonError<InvalidNetworkRemotes>, schema_type = Option<BTreeMap<String, Remote>>, example = json!({
         "ms-00": {
             "url": "http://localhost:7700"
         },
@@ -154,8 +201,6 @@ pub struct Network {
             "url": "http://localhost:7701"
         }
     }))]
-    #[deserr(default, error = DeserrJsonError<InvalidNetworkRemotes>)]
-    #[serde(default)]
     pub previous_remotes: Setting<BTreeMap<String, Option<Remote>>>,
 }
 
@@ -180,6 +225,7 @@ impl Remote {
                 })?,
             search_api_key: self.search_api_key.set(),
             write_api_key: self.write_api_key.set(),
+            status: route::Status::default(),
         })
     }
 }
@@ -204,17 +250,14 @@ impl Aggregate for PatchNetworkAnalytics {
     }
 }
 
-/// Configure Network
+/// Configure network topology
 ///
-/// Add or remove nodes from network.
-#[utoipa::path(
-    patch,
-    path = "",
-    tag = "Network",
+/// Add or remove remote nodes from the network. Changes apply to the current instance’s view of the cluster.
+#[routes::path(
     request_body = Network,
     security(("Bearer" = ["network.update", "*"])),
     responses(
-        (status = OK, description = "New network state is returned",  body = Network, content_type = "application/json", example = json!(
+        (status = OK, description = "New network state is returned.",  body = Network, content_type = "application/json", example = json!(
             {
                 "self": "ms-0",
                 "remotes": {
@@ -223,7 +266,7 @@ impl Aggregate for PatchNetworkAnalytics {
                     "ms-2": Remote { url: Setting::Set("http://localhost:7702".into()), search_api_key: Setting::Set("bar".into()), write_api_key: Setting::Set("foo".into()) },
             }
         })),
-        (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "The Authorization header is missing. It must use the bearer authorization method.",
                 "code": "missing_authorization_header",
@@ -243,38 +286,123 @@ async fn patch_network(
     current_edition::patch_network(index_scheduler, new_network, req, analytics).await
 }
 
+/// Network control
+///
+/// Send messages to control the progress of a network topology change task.
+///
+/// The route is mostly used internally when sending a PATCH to the network, but is accessible for manual control as well.
+#[routes::path(
+    request_body = route::NetworkChange,
+    security(("Bearer" = ["network.update", "*"])),
+    responses(
+        (status = OK, description = "Empty response."),
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
+            {
+                "message": "The Authorization header is missing. It must use the bearer authorization method.",
+                "code": "missing_authorization_header",
+                "type": "auth",
+                "link": "https://docs.meilisearch.com/errors#missing_authorization_header"
+            }
+        )),
+    )
+)]
+async fn post_network_change(
+    index_scheduler: GuardedData<ActionPolicy<{ actions::NETWORK_UPDATE }>, Data<IndexScheduler>>,
+    payload: Json<route::NetworkChange>,
+) -> Result<HttpResponse, ResponseError> {
+    index_scheduler.features().check_network("Using the /network/control route")?;
+    current_edition::post_network_change(index_scheduler, payload.into_inner()).await
+}
+
+/// Merges existing network from the DB with the incoming network patch.
+///
+/// **If the resulting network has a leader**, then it verifies the following post-conditions
+///
+/// 1. One of the remotes is the leader
+/// 2. There exists at least one shard.
+/// 3. Any shard has at least one remote.
+/// 4. Any remote owning a shard is in the list of remotes.
 fn merge_networks(
     old_network: DbNetwork,
     new_network: Network,
 ) -> Result<DbNetwork, ResponseError> {
-    let merged_self = match new_network.local {
-        Setting::Set(new_self) => Some(new_self),
-        Setting::Reset => None,
-        Setting::NotSet => old_network.local,
+    let DbNetwork {
+        local: old_local,
+        remotes: old_remotes,
+        shards: old_shards,
+        leader: old_leader,
+        version: _,
+    } = old_network;
+    let Network {
+        remotes: new_remotes,
+        shards: new_shards,
+        local: new_local,
+        leader: new_leader,
+        previous_remotes: _,
+        previous_shards: _,
+    } = new_network;
+
+    let (renamed_from_to, merged_self) = match (new_local, old_local) {
+        (Setting::Set(new_self), Some(old_local)) => {
+            ((new_self != old_local).then_some((old_local, new_self.clone())), Some(new_self))
+        }
+        (Setting::Set(new_self), None) => (None, Some(new_self)),
+        (Setting::Reset, _) => (None, None),
+        (Setting::NotSet, old_local) => (None, old_local),
     };
-    let merged_leader = match new_network.leader {
+    let merged_leader = match new_leader {
         Setting::Set(new_leader) => Some(new_leader),
         Setting::Reset => None,
-        Setting::NotSet => old_network.leader,
+        Setting::NotSet => old_leader,
     };
     match (merged_leader.as_deref(), merged_self.as_deref()) {
         // 1. Always allowed if there is no leader
         (None, _) => (),
         // 2. Allowed if the leader is self
-        (Some(leader), Some(this)) if leader == this => (),
+        (Some(leader), Some(this)) if leader == this => {
+            // renaming is forbidden when there is a leader
+            if let Some((old_self, new_self)) = renamed_from_to {
+                return Err(MeilisearchHttpError::RenamedSelf { old_self, new_self }.into());
+            }
+        }
         // 3. Any other change is disallowed
         (Some(leader), _) => {
             return Err(MeilisearchHttpError::NotLeader { leader: leader.to_string() }.into())
         }
     }
     let new_version = uuid::Uuid::now_v7();
-    let merged_remotes = match new_network.remotes {
+
+    let mut merged_shards = match new_shards {
+        Setting::Set(new_shards) => {
+            let mut merged_shards = BTreeMap::new();
+            for either_or_both in
+                old_shards.into_iter().merge_join_by(new_shards, |left, right| left.0.cmp(&right.0))
+            {
+                match either_or_both {
+                    EitherOrBoth::Both((name, old_shard), (_, Some(new_shard))) => {
+                        merged_shards.insert(name, new_shard.into_db_shard(old_shard.remotes));
+                    }
+                    EitherOrBoth::Both((_, _), (_, None)) | EitherOrBoth::Right((_, None)) => {}
+                    EitherOrBoth::Left((name, shard)) => {
+                        merged_shards.insert(name, shard);
+                    }
+                    EitherOrBoth::Right((name, Some(shard))) => {
+                        merged_shards.insert(name, shard.into_db_shard(Default::default()));
+                    }
+                }
+            }
+            merged_shards
+        }
+        Setting::Reset => BTreeMap::new(),
+        Setting::NotSet => old_shards,
+    };
+
+    let merged_remotes = match new_remotes {
         Setting::Set(new_remotes) => {
             let mut merged_remotes = BTreeMap::new();
-            for either_or_both in old_network
-                .remotes
+            for either_or_both in old_remotes
                 .into_iter()
-                .merge_join_by(new_remotes.into_iter(), |left, right| left.0.cmp(&right.0))
+                .merge_join_by(new_remotes, |left, right| left.0.cmp(&right.0))
             {
                 match either_or_both {
                     EitherOrBoth::Both((key, old), (_, Some(new))) => {
@@ -282,6 +410,7 @@ fn merge_networks(
                             url: old_url,
                             search_api_key: old_search_api_key,
                             write_api_key: old_write_api_key,
+                            status: _,
                         } = old;
 
                         let Remote {
@@ -321,10 +450,17 @@ fn merge_networks(
                                 Setting::Reset => None,
                                 Setting::NotSet => old_write_api_key,
                             },
+                            status: Default::default(),
                         };
                         merged_remotes.insert(key, merged);
                     }
-                    EitherOrBoth::Both((_, _), (_, None)) | EitherOrBoth::Right((_, None)) => {}
+                    EitherOrBoth::Both((removed_remote, _), (_, None))
+                    | EitherOrBoth::Right((removed_remote, None)) => {
+                        // remove removed remotes from all shards
+                        for shard in merged_shards.values_mut() {
+                            shard.remotes.remove(&removed_remote);
+                        }
+                    }
                     EitherOrBoth::Left((key, node)) => {
                         merged_remotes.insert(key, node);
                     }
@@ -337,13 +473,48 @@ fn merge_networks(
             merged_remotes
         }
         Setting::Reset => BTreeMap::new(),
-        Setting::NotSet => old_network.remotes,
+        Setting::NotSet => old_remotes,
     };
+
+    // enforce (3) by removing any shard without remotes
+    merged_shards.retain(|_, shard| !shard.remotes.is_empty());
+
+    if let Some(merged_leader) = &merged_leader {
+        // (1): the leader is a remote
+        if !merged_remotes.contains_key(merged_leader) {
+            return Err(ResponseError::from_msg(
+                format!("leader `{merged_leader}` is missing from remotes"),
+                Code::InvalidNetworkRemotes,
+            ));
+        }
+        // (2): there exists at least one shard
+        if merged_shards.is_empty() {
+            return Err(ResponseError::from_msg(
+                "there must be at least one shard owned by at least one remote".into(),
+                Code::InvalidNetworkShards,
+            ));
+        }
+        // (3): any shard has at least one remote
+        // enforced above
+        // 4. Any remote owning a shard is in the list of remotes.
+        for (shard_name, shard) in &merged_shards {
+            for remote in &shard.remotes {
+                if !merged_remotes.contains_key(remote) {
+                    return Err(ResponseError::from_msg(
+                        format!("unknown remote `{remote}` in `.{shard_name}.remotes`"),
+                        Code::InvalidNetworkShards,
+                    ));
+                }
+            }
+        }
+    }
+
     let merged_network = DbNetwork {
         local: merged_self,
         remotes: merged_remotes,
         leader: merged_leader,
         version: new_version,
+        shards: merged_shards,
     };
     Ok(merged_network)
 }

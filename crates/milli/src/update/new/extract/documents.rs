@@ -142,6 +142,7 @@ impl<'extractor> Extractor<'extractor> for DocumentsExtractor<'_, '_> {
                         &content,
                         vector_content.as_ref(),
                         embedder_actions,
+                        true,
                         &mut new_fields_ids_map,
                         &mut document_buffer,
                     )?;
@@ -173,6 +174,7 @@ impl<'extractor> Extractor<'extractor> for DocumentsExtractor<'_, '_> {
                         &content,
                         inserted_vectors.as_ref(),
                         embedder_actions,
+                        true,
                         &mut new_fields_ids_map,
                         &mut document_buffer,
                     )?;
@@ -239,6 +241,7 @@ impl<'extractor> SettingsChangeExtractor<'extractor> for SettingsChangeDocumentE
                 &content,
                 Some(&vector_content),
                 self.embedder_actions,
+                false,
                 &mut new_fields_ids_map,
                 &mut document_buffer,
             )?;
@@ -256,15 +259,14 @@ impl<'extractor> SettingsChangeExtractor<'extractor> for SettingsChangeDocumentE
 /// modifies them by adding or removing vector fields based on embedder actions,
 /// and then updates the database.
 #[tracing::instrument(level = "trace", skip_all, target = "indexing::documents::extract")]
-pub fn update_database_documents<'indexer, MSP, SD>(
+pub fn update_database_documents<'indexer, SD>(
     documents: &'indexer DocumentsIndentifiers<'indexer>,
-    indexing_context: IndexingContext<MSP>,
+    indexing_context: IndexingContext,
     extractor_sender: &ExtractorBbqueueSender,
     settings_delta: &SD,
     extractor_allocs: &mut ThreadLocal<FullySend<Bump>>,
 ) -> Result<()>
 where
-    MSP: Fn() -> bool + Sync,
     SD: SettingsDelta,
 {
     if !must_update_database(settings_delta) {

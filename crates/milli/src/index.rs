@@ -1,19 +1,20 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::fs::File;
 use std::path::Path;
 
 use cellulite::Cellulite;
-use deserr::Deserr;
-use heed::types::*;
-use heed::{CompactionOption, Database, DatabaseStat, RoTxn, RwTxn, Unspecified, WithoutTls};
+use charabia::Tokenizer;
+use heed::types::{SerdeJson, *};
+use heed::{
+    CommitOrAbort, CompactionOption, Database, DatabaseStat, RoTxn, RwTxn, Unspecified, WithoutTls,
+};
 use indexmap::IndexMap;
 use roaring::RoaringBitmap;
 use rstar::RTree;
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use crate::constants::{self, RESERVED_GEO_FIELD_NAME, RESERVED_VECTORS_FIELD_NAME};
 use crate::database_stats::DatabaseStats;
@@ -26,12 +27,14 @@ use crate::heed_codec::facet::{
     FieldIdCodec, OrderedF64Codec,
 };
 use crate::heed_codec::version::VersionCodec;
-use crate::heed_codec::{BEU16StrCodec, FstSetCodec, StrBEU16Codec, StrRefCodec};
+use crate::heed_codec::{BEU16StrCodec, FstSetCodec, StrBEU16Codec, StrRefCodec, SynonymsKeyCodec};
 use crate::order_by_map::OrderByMap;
 use crate::progress::Progress;
 use crate::prompt::PromptData;
 use crate::proximity::ProximityPrecision;
+use crate::sharding::{DbShardDocids, Shards};
 use crate::update::new::StdResult;
+use crate::update::settings::normalize;
 use crate::vector::db::IndexEmbeddingConfigs;
 use crate::vector::{Embedding, VectorStore, VectorStoreBackend, VectorStoreStats};
 use crate::{
@@ -54,6 +57,7 @@ pub mod main_key {
     pub const HIDDEN_FACETED_FIELDS_KEY: &str = "hidden-faceted-fields";
     pub const FILTERABLE_FIELDS_KEY: &str = "filterable-fields";
     pub const SORTABLE_FIELDS_KEY: &str = "sortable-fields";
+    pub const FOREIGN_KEYS_KEY: &str = "foreign-keys";
     pub const FIELD_DISTRIBUTION_KEY: &str = "fields-distribution";
     pub const FIELDS_IDS_MAP_KEY: &str = "fields-ids-map";
     pub const FIELDIDS_WEIGHTS_MAP_KEY: &str = "fieldids-weights-map";
@@ -66,7 +70,6 @@ pub mod main_key {
     pub const NON_SEPARATOR_TOKENS_KEY: &str = "non-separator-tokens";
     pub const SEPARATOR_TOKENS_KEY: &str = "separator-tokens";
     pub const DICTIONARY_KEY: &str = "dictionary";
-    pub const SYNONYMS_KEY: &str = "synonyms";
     pub const USER_DEFINED_SYNONYMS_KEY: &str = "user-defined-synonyms";
     pub const WORDS_FST_KEY: &str = "words-fst";
     pub const WORDS_PREFIXES_FST_KEY: &str = "words-prefixes-fst";
@@ -96,6 +99,7 @@ pub mod db_name {
     pub const MAIN: &str = "main";
     pub const WORD_DOCIDS: &str = "word-docids";
     pub const EXACT_WORD_DOCIDS: &str = "exact-word-docids";
+    pub const SYNONYMS: &str = "synonyms";
     pub const WORD_PREFIX_DOCIDS: &str = "word-prefix-docids";
     pub const EXACT_WORD_PREFIX_DOCIDS: &str = "exact-word-prefix-docids";
     pub const EXTERNAL_DOCUMENTS_IDS: &str = "external-documents-ids";
@@ -116,11 +120,12 @@ pub mod db_name {
     pub const FIELD_ID_DOCID_FACET_F64S: &str = "field-id-docid-facet-f64s";
     pub const FIELD_ID_DOCID_FACET_STRINGS: &str = "field-id-docid-facet-strings";
     pub const VECTOR_EMBEDDER_CATEGORY_ID: &str = "vector-embedder-category-id";
+    pub const SHARD_DOCIDS: &str = "shard-docids";
     pub const VECTOR_STORE: &str = "vector-arroy";
-    pub const CELLULITE: &str = "cellulite";
+    pub const CELLULITE: &str = "cellulite"; // used as a prefix, counted as `Cellulite::nb_dbs`
     pub const DOCUMENTS: &str = "documents";
 }
-const NUMBER_OF_DBS: u32 = 25 + Cellulite::nb_dbs();
+const NUMBER_OF_DBS: u32 = 27 + Cellulite::nb_dbs();
 
 #[derive(Clone)]
 pub struct Index {
@@ -128,69 +133,89 @@ pub struct Index {
     pub(crate) env: heed::Env<WithoutTls>,
 
     /// Contains many different types (e.g. the fields ids map).
-    pub(crate) main: Database<Unspecified, Unspecified>,
+    pub(crate) main: Database<'static, Unspecified, Unspecified>,
 
     /// Maps the external documents ids with the internal document id.
-    pub external_documents_ids: Database<Str, BEU32>,
+    pub external_documents_ids: Database<'static, Str, BEU32>,
 
     /// A word and all the documents ids containing the word.
-    pub word_docids: Database<Str, CboRoaringBitmapCodec>,
+    pub word_docids: Database<'static, Str, CboRoaringBitmapCodec>,
 
     /// A word and all the documents ids containing the word, from attributes for which typos are not allowed.
-    pub exact_word_docids: Database<Str, CboRoaringBitmapCodec>,
+    pub exact_word_docids: Database<'static, Str, CboRoaringBitmapCodec>,
+
+    /// A list of words and the list of synonyms associated to it.
+    pub synonyms: heed::Database<'static, SynonymsKeyCodec<String>, SerdeJson<AssociatedSynonyms>>,
 
     /// A prefix of word and all the documents ids containing this prefix.
-    pub word_prefix_docids: Database<Str, CboRoaringBitmapCodec>,
+    pub word_prefix_docids: Database<'static, Str, CboRoaringBitmapCodec>,
 
     /// A prefix of word and all the documents ids containing this prefix, from attributes for which typos are not allowed.
-    pub exact_word_prefix_docids: Database<Str, CboRoaringBitmapCodec>,
+    pub exact_word_prefix_docids: Database<'static, Str, CboRoaringBitmapCodec>,
 
     /// Maps the proximity between a pair of words with all the docids where this relation appears.
-    pub word_pair_proximity_docids: Database<U8StrStrCodec, CboRoaringBitmapCodec>,
+    pub word_pair_proximity_docids: Database<'static, U8StrStrCodec, CboRoaringBitmapCodec>,
 
     /// Maps the word and the position with the docids that corresponds to it.
-    pub word_position_docids: Database<StrBEU16Codec, CboRoaringBitmapCodec>,
+    pub word_position_docids: Database<'static, StrBEU16Codec, CboRoaringBitmapCodec>,
     /// Maps the word and the field id with the docids that corresponds to it.
-    pub word_fid_docids: Database<StrBEU16Codec, CboRoaringBitmapCodec>,
+    pub word_fid_docids: Database<'static, StrBEU16Codec, CboRoaringBitmapCodec>,
 
     /// Maps the field id and the word count with the docids that corresponds to it.
-    pub field_id_word_count_docids: Database<FieldIdWordCountCodec, CboRoaringBitmapCodec>,
+    pub field_id_word_count_docids: Database<'static, FieldIdWordCountCodec, CboRoaringBitmapCodec>,
     /// Maps the word prefix and a position with all the docids where the prefix appears at the position.
-    pub word_prefix_position_docids: Database<StrBEU16Codec, CboRoaringBitmapCodec>,
+    pub word_prefix_position_docids: Database<'static, StrBEU16Codec, CboRoaringBitmapCodec>,
     /// Maps the word prefix and a field id with all the docids where the prefix appears inside the field
-    pub word_prefix_fid_docids: Database<StrBEU16Codec, CboRoaringBitmapCodec>,
+    pub word_prefix_fid_docids: Database<'static, StrBEU16Codec, CboRoaringBitmapCodec>,
 
     /// Maps the facet field id and the docids for which this field exists
-    pub facet_id_exists_docids: Database<FieldIdCodec, CboRoaringBitmapCodec>,
+    pub facet_id_exists_docids: Database<'static, FieldIdCodec, CboRoaringBitmapCodec>,
     /// Maps the facet field id and the docids for which this field is set as null
-    pub facet_id_is_null_docids: Database<FieldIdCodec, CboRoaringBitmapCodec>,
+    pub facet_id_is_null_docids: Database<'static, FieldIdCodec, CboRoaringBitmapCodec>,
     /// Maps the facet field id and the docids for which this field is considered empty
-    pub facet_id_is_empty_docids: Database<FieldIdCodec, CboRoaringBitmapCodec>,
+    pub facet_id_is_empty_docids: Database<'static, FieldIdCodec, CboRoaringBitmapCodec>,
 
     /// Maps the facet field id and ranges of numbers with the docids that corresponds to them.
-    pub facet_id_f64_docids: Database<FacetGroupKeyCodec<OrderedF64Codec>, FacetGroupValueCodec>,
+    pub facet_id_f64_docids:
+        Database<'static, FacetGroupKeyCodec<OrderedF64Codec>, FacetGroupValueCodec>,
     /// Maps the facet field id and ranges of strings with the docids that corresponds to them.
-    pub facet_id_string_docids: Database<FacetGroupKeyCodec<StrRefCodec>, FacetGroupValueCodec>,
+    pub facet_id_string_docids:
+        Database<'static, FacetGroupKeyCodec<StrRefCodec>, FacetGroupValueCodec>,
     /// Maps the facet field id of the normalized-for-search string facets with their original versions.
-    pub facet_id_normalized_string_strings: Database<BEU16StrCodec, SerdeJson<BTreeSet<String>>>,
+    pub facet_id_normalized_string_strings:
+        Database<'static, BEU16StrCodec, SerdeJson<BTreeSet<String>>>,
     /// Maps the facet field id of the string facets with an FST containing all the facets values.
-    pub facet_id_string_fst: Database<BEU16, FstSetCodec>,
+    pub facet_id_string_fst: Database<'static, BEU16, FstSetCodec>,
 
     /// Maps the document id, the facet field id and the numbers.
-    pub field_id_docid_facet_f64s: Database<FieldDocIdFacetF64Codec, Unit>,
+    pub field_id_docid_facet_f64s: Database<'static, FieldDocIdFacetF64Codec, Unit>,
     /// Maps the document id, the facet field id and the strings.
-    pub field_id_docid_facet_strings: Database<FieldDocIdFacetStringCodec, Str>,
+    pub field_id_docid_facet_strings: Database<'static, FieldDocIdFacetStringCodec, Str>,
 
     /// Maps an embedder name to its id in the vector store.
-    pub(crate) embedder_category_id: Database<Unspecified, Unspecified>,
+    pub(crate) embedder_category_id: Database<'static, Unspecified, Unspecified>,
     /// Vector store based on hannoy™.
-    pub vector_store: hannoy::Database<Unspecified>,
+    pub vector_store: hannoy::Database<'static, Unspecified>,
+
+    /// Maps a shard name to the docids belonging to this shard
+    pub shard_docids: Database<'static, Str, CboRoaringBitmapCodec>,
 
     /// Geo store based on cellulite™.
-    pub cellulite: Cellulite,
+    pub cellulite: Cellulite<'static>,
 
     /// Maps the document id to the document as an obkv store.
-    pub(crate) documents: Database<BEU32, ObkvCodec>,
+    pub(crate) documents: Database<'static, BEU32, ObkvCodec>,
+}
+
+pub enum CreateOrOpen {
+    Open,
+    Create { shards: Option<Shards> },
+}
+
+impl CreateOrOpen {
+    pub fn create_without_shards() -> Self {
+        CreateOrOpen::Create { shards: None }
+    }
 }
 
 impl Index {
@@ -199,55 +224,255 @@ impl Index {
         path: P,
         created_at: time::OffsetDateTime,
         updated_at: time::OffsetDateTime,
-        creation: bool,
+        create_or_open: CreateOrOpen,
     ) -> Result<Index> {
         use db_name::*;
 
         options.max_dbs(NUMBER_OF_DBS);
 
-        let env = unsafe { options.open(path) }?;
-        let mut wtxn = env.write_txn()?;
-        let main = env.database_options().name(MAIN).create(&mut wtxn)?;
-        let word_docids = env.create_database(&mut wtxn, Some(WORD_DOCIDS))?;
-        let external_documents_ids =
-            env.create_database(&mut wtxn, Some(EXTERNAL_DOCUMENTS_IDS))?;
-        let exact_word_docids = env.create_database(&mut wtxn, Some(EXACT_WORD_DOCIDS))?;
-        let word_prefix_docids = env.create_database(&mut wtxn, Some(WORD_PREFIX_DOCIDS))?;
-        let exact_word_prefix_docids =
-            env.create_database(&mut wtxn, Some(EXACT_WORD_PREFIX_DOCIDS))?;
-        let word_pair_proximity_docids =
-            env.create_database(&mut wtxn, Some(WORD_PAIR_PROXIMITY_DOCIDS))?;
-        let word_position_docids = env.create_database(&mut wtxn, Some(WORD_POSITION_DOCIDS))?;
-        let word_fid_docids = env.create_database(&mut wtxn, Some(WORD_FIELD_ID_DOCIDS))?;
-        let field_id_word_count_docids =
-            env.create_database(&mut wtxn, Some(FIELD_ID_WORD_COUNT_DOCIDS))?;
-        let word_prefix_position_docids =
-            env.create_database(&mut wtxn, Some(WORD_PREFIX_POSITION_DOCIDS))?;
-        let word_prefix_fid_docids =
-            env.create_database(&mut wtxn, Some(WORD_PREFIX_FIELD_ID_DOCIDS))?;
-        let facet_id_f64_docids = env.create_database(&mut wtxn, Some(FACET_ID_F64_DOCIDS))?;
-        let facet_id_string_docids =
-            env.create_database(&mut wtxn, Some(FACET_ID_STRING_DOCIDS))?;
-        let facet_id_normalized_string_strings =
-            env.create_database(&mut wtxn, Some(FACET_ID_NORMALIZED_STRING_STRINGS))?;
-        let facet_id_string_fst = env.create_database(&mut wtxn, Some(FACET_ID_STRING_FST))?;
-        let facet_id_exists_docids =
-            env.create_database(&mut wtxn, Some(FACET_ID_EXISTS_DOCIDS))?;
-        let facet_id_is_null_docids =
-            env.create_database(&mut wtxn, Some(FACET_ID_IS_NULL_DOCIDS))?;
-        let facet_id_is_empty_docids =
-            env.create_database(&mut wtxn, Some(FACET_ID_IS_EMPTY_DOCIDS))?;
-        let field_id_docid_facet_f64s =
-            env.create_database(&mut wtxn, Some(FIELD_ID_DOCID_FACET_F64S))?;
-        let field_id_docid_facet_strings =
-            env.create_database(&mut wtxn, Some(FIELD_ID_DOCID_FACET_STRINGS))?;
-        // vector stuff
-        let embedder_category_id =
-            env.create_database(&mut wtxn, Some(VECTOR_EMBEDDER_CATEGORY_ID))?;
-        let vector_store = env.create_database(&mut wtxn, Some(VECTOR_STORE))?;
-        let cellulite = cellulite::Cellulite::create_from_env(&env, &mut wtxn, CELLULITE)?;
+        struct Databases<'t> {
+            main: Database<'t, Unspecified, Unspecified>,
+            external_documents_ids: Database<'t, Str, BEU32>,
+            word_docids: Database<'t, Str, CboRoaringBitmapCodec>,
+            exact_word_docids: Database<'t, Str, CboRoaringBitmapCodec>,
+            synonyms: Database<'t, SynonymsKeyCodec<String>, SerdeJson<AssociatedSynonyms>>,
+            word_prefix_docids: Database<'t, Str, CboRoaringBitmapCodec>,
+            exact_word_prefix_docids: Database<'t, Str, CboRoaringBitmapCodec>,
+            word_pair_proximity_docids: Database<'t, U8StrStrCodec, CboRoaringBitmapCodec>,
+            word_position_docids: Database<'t, StrBEU16Codec, CboRoaringBitmapCodec>,
+            word_fid_docids: Database<'t, StrBEU16Codec, CboRoaringBitmapCodec>,
+            field_id_word_count_docids: Database<'t, FieldIdWordCountCodec, CboRoaringBitmapCodec>,
+            word_prefix_position_docids: Database<'t, StrBEU16Codec, CboRoaringBitmapCodec>,
+            word_prefix_fid_docids: Database<'t, StrBEU16Codec, CboRoaringBitmapCodec>,
+            facet_id_exists_docids: Database<'t, FieldIdCodec, CboRoaringBitmapCodec>,
+            facet_id_is_null_docids: Database<'t, FieldIdCodec, CboRoaringBitmapCodec>,
+            facet_id_is_empty_docids: Database<'t, FieldIdCodec, CboRoaringBitmapCodec>,
+            facet_id_f64_docids:
+                Database<'t, FacetGroupKeyCodec<OrderedF64Codec>, FacetGroupValueCodec>,
+            facet_id_string_docids:
+                Database<'t, FacetGroupKeyCodec<StrRefCodec>, FacetGroupValueCodec>,
+            facet_id_normalized_string_strings:
+                Database<'t, BEU16StrCodec, SerdeJson<BTreeSet<String>>>,
+            facet_id_string_fst: Database<'t, BEU16, FstSetCodec>,
+            field_id_docid_facet_f64s: Database<'t, FieldDocIdFacetF64Codec, Unit>,
+            field_id_docid_facet_strings: Database<'t, FieldDocIdFacetStringCodec, Str>,
+            embedder_category_id: Database<'t, Unspecified, Unspecified>,
+            vector_store: hannoy::Database<'t, Unspecified>,
+            shard_docids: Database<'t, Str, CboRoaringBitmapCodec>,
+            cellulite: Cellulite<'t>,
+            documents: Database<'t, BEU32, ObkvCodec>,
+        }
 
-        let documents = env.create_database(&mut wtxn, Some(DOCUMENTS))?;
+        impl<'e> Databases<'e> {
+            /// Writes the version of the database.
+            fn put_version(
+                &self,
+                wtxn: &mut RwTxn<'_>,
+                (major, minor, patch): (u32, u32, u32),
+            ) -> heed::Result<()> {
+                self.main.remap_types::<Str, VersionCodec>().put(
+                    wtxn,
+                    main_key::VERSION_KEY,
+                    &(major, minor, patch),
+                )
+            }
+
+            /// Get the version of the database. `None` if it was never set.
+            fn get_version(&self, rtxn: &RoTxn<'_>) -> heed::Result<Option<(u32, u32, u32)>> {
+                self.main.remap_types::<Str, VersionCodec>().get(rtxn, main_key::VERSION_KEY)
+            }
+
+            /* vector store */
+            /// Writes the vector store
+            fn put_vector_store(
+                &self,
+                wtxn: &mut RwTxn<'_>,
+                backend: VectorStoreBackend,
+            ) -> Result<()> {
+                Ok(self.main.remap_types::<Str, SerdeJson<VectorStoreBackend>>().put(
+                    wtxn,
+                    main_key::VECTOR_STORE_BACKEND,
+                    &backend,
+                )?)
+            }
+
+            /// A view of the list of docids per shard.
+            pub fn shard_docids(&self) -> DbShardDocids<'e> {
+                DbShardDocids::from_database(self.shard_docids)
+            }
+        }
+
+        impl heed::OnCommit for Databases<'_> {
+            type Committed = Databases<'static>;
+
+            fn on_commit(self, token: &heed::CommitToken) -> Self::Committed {
+                let Databases {
+                    main,
+                    external_documents_ids,
+                    word_docids,
+                    exact_word_docids,
+                    synonyms,
+                    word_prefix_docids,
+                    exact_word_prefix_docids,
+                    word_pair_proximity_docids,
+                    word_position_docids,
+                    word_fid_docids,
+                    field_id_word_count_docids,
+                    word_prefix_position_docids,
+                    word_prefix_fid_docids,
+                    facet_id_exists_docids,
+                    facet_id_is_null_docids,
+                    facet_id_is_empty_docids,
+                    facet_id_f64_docids,
+                    facet_id_string_docids,
+                    facet_id_normalized_string_strings,
+                    facet_id_string_fst,
+                    field_id_docid_facet_f64s,
+                    field_id_docid_facet_strings,
+                    embedder_category_id,
+                    vector_store,
+                    shard_docids,
+                    cellulite,
+                    documents,
+                } = self;
+
+                Databases {
+                    main: main.on_commit(token),
+                    external_documents_ids: external_documents_ids.on_commit(token),
+                    word_docids: word_docids.on_commit(token),
+                    exact_word_docids: exact_word_docids.on_commit(token),
+                    synonyms: synonyms.on_commit(token),
+                    word_prefix_docids: word_prefix_docids.on_commit(token),
+                    exact_word_prefix_docids: exact_word_prefix_docids.on_commit(token),
+                    word_pair_proximity_docids: word_pair_proximity_docids.on_commit(token),
+                    word_position_docids: word_position_docids.on_commit(token),
+                    word_fid_docids: word_fid_docids.on_commit(token),
+                    field_id_word_count_docids: field_id_word_count_docids.on_commit(token),
+                    word_prefix_position_docids: word_prefix_position_docids.on_commit(token),
+                    word_prefix_fid_docids: word_prefix_fid_docids.on_commit(token),
+                    facet_id_exists_docids: facet_id_exists_docids.on_commit(token),
+                    facet_id_is_null_docids: facet_id_is_null_docids.on_commit(token),
+                    facet_id_is_empty_docids: facet_id_is_empty_docids.on_commit(token),
+                    facet_id_f64_docids: facet_id_f64_docids.on_commit(token),
+                    facet_id_string_docids: facet_id_string_docids.on_commit(token),
+                    facet_id_normalized_string_strings: facet_id_normalized_string_strings
+                        .on_commit(token),
+                    facet_id_string_fst: facet_id_string_fst.on_commit(token),
+                    field_id_docid_facet_f64s: field_id_docid_facet_f64s.on_commit(token),
+                    field_id_docid_facet_strings: field_id_docid_facet_strings.on_commit(token),
+                    embedder_category_id: embedder_category_id.on_commit(token),
+                    vector_store: vector_store.on_commit(token),
+                    shard_docids: shard_docids.on_commit(token),
+                    cellulite: cellulite.on_commit(token),
+                    documents: documents.on_commit(token),
+                }
+            }
+        }
+
+        let env = unsafe { options.open(path) }?;
+        let wtxn = env.write_txn()?;
+        let databases = env
+            .create_databases_and_commit(wtxn, |dbo, wtxn| -> Result<_> {
+                let databases = Databases {
+                    main: dbo.database_options().name(MAIN).create(wtxn)?,
+                    word_docids: dbo.create_database(wtxn, Some(WORD_DOCIDS))?,
+                    external_documents_ids: dbo
+                        .create_database(wtxn, Some(EXTERNAL_DOCUMENTS_IDS))?,
+                    exact_word_docids: dbo.create_database(wtxn, Some(EXACT_WORD_DOCIDS))?,
+                    word_prefix_docids: dbo.create_database(wtxn, Some(WORD_PREFIX_DOCIDS))?,
+                    synonyms: dbo.create_database(wtxn, Some(SYNONYMS))?,
+                    exact_word_prefix_docids: dbo
+                        .create_database(wtxn, Some(EXACT_WORD_PREFIX_DOCIDS))?,
+                    word_pair_proximity_docids: dbo
+                        .create_database(wtxn, Some(WORD_PAIR_PROXIMITY_DOCIDS))?,
+                    word_position_docids: dbo.create_database(wtxn, Some(WORD_POSITION_DOCIDS))?,
+                    word_fid_docids: dbo.create_database(wtxn, Some(WORD_FIELD_ID_DOCIDS))?,
+                    field_id_word_count_docids: dbo
+                        .create_database(wtxn, Some(FIELD_ID_WORD_COUNT_DOCIDS))?,
+                    word_prefix_position_docids: dbo
+                        .create_database(wtxn, Some(WORD_PREFIX_POSITION_DOCIDS))?,
+                    word_prefix_fid_docids: dbo
+                        .create_database(wtxn, Some(WORD_PREFIX_FIELD_ID_DOCIDS))?,
+                    facet_id_f64_docids: dbo.create_database(wtxn, Some(FACET_ID_F64_DOCIDS))?,
+                    facet_id_string_docids: dbo
+                        .create_database(wtxn, Some(FACET_ID_STRING_DOCIDS))?,
+                    facet_id_normalized_string_strings: dbo
+                        .create_database(wtxn, Some(FACET_ID_NORMALIZED_STRING_STRINGS))?,
+                    facet_id_string_fst: dbo.create_database(wtxn, Some(FACET_ID_STRING_FST))?,
+                    facet_id_exists_docids: dbo
+                        .create_database(wtxn, Some(FACET_ID_EXISTS_DOCIDS))?,
+                    facet_id_is_null_docids: dbo
+                        .create_database(wtxn, Some(FACET_ID_IS_NULL_DOCIDS))?,
+                    facet_id_is_empty_docids: dbo
+                        .create_database(wtxn, Some(FACET_ID_IS_EMPTY_DOCIDS))?,
+                    field_id_docid_facet_f64s: dbo
+                        .create_database(wtxn, Some(FIELD_ID_DOCID_FACET_F64S))?,
+                    field_id_docid_facet_strings: dbo
+                        .create_database(wtxn, Some(FIELD_ID_DOCID_FACET_STRINGS))?,
+                    embedder_category_id: dbo
+                        .create_database(wtxn, Some(VECTOR_EMBEDDER_CATEGORY_ID))?,
+                    vector_store: dbo.create_database(wtxn, Some(VECTOR_STORE))?,
+                    shard_docids: dbo.create_database(wtxn, Some(SHARD_DOCIDS))?,
+                    cellulite: cellulite::Cellulite::create_from_dbo(dbo, wtxn, CELLULITE)?,
+                    documents: dbo.create_database(wtxn, Some(DOCUMENTS))?,
+                };
+
+                if let CreateOrOpen::Create { shards } = create_or_open {
+                    if databases.get_version(wtxn)?.is_none() {
+                        databases.put_version(
+                            wtxn,
+                            (
+                                constants::VERSION_MAJOR,
+                                constants::VERSION_MINOR,
+                                constants::VERSION_PATCH,
+                            ),
+                        )?;
+                        // The database before v1.29 defaulted to using arroy, so we
+                        // need to set it explicitly because the new default is hannoy.
+                        databases.put_vector_store(wtxn, VectorStoreBackend::Hannoy)?;
+                    }
+
+                    if let Some(shards) = shards {
+                        let shard_docids = databases.shard_docids();
+                        for shard in shards.as_sorted_slice() {
+                            shard_docids.add_shard(wtxn, &shard.name)?;
+                        }
+                    }
+                }
+
+                Ok(CommitOrAbort::<_, ()>::Commit(databases))
+            })?
+            .unwrap_commit();
+
+        let Databases {
+            main,
+            external_documents_ids,
+            word_docids,
+            exact_word_docids,
+            synonyms,
+            word_prefix_docids,
+            exact_word_prefix_docids,
+            word_pair_proximity_docids,
+            word_position_docids,
+            word_fid_docids,
+            field_id_word_count_docids,
+            word_prefix_position_docids,
+            word_prefix_fid_docids,
+            facet_id_exists_docids,
+            facet_id_is_null_docids,
+            facet_id_is_empty_docids,
+            facet_id_f64_docids,
+            facet_id_string_docids,
+            facet_id_normalized_string_strings,
+            facet_id_string_fst,
+            field_id_docid_facet_f64s,
+            field_id_docid_facet_strings,
+            embedder_category_id,
+            vector_store,
+            shard_docids,
+            cellulite,
+            documents,
+        } = databases;
 
         let this = Index {
             env: env.clone(),
@@ -255,6 +480,7 @@ impl Index {
             external_documents_ids,
             word_docids,
             exact_word_docids,
+            synonyms,
             word_prefix_docids,
             exact_word_prefix_docids,
             word_pair_proximity_docids,
@@ -274,19 +500,10 @@ impl Index {
             field_id_docid_facet_strings,
             vector_store,
             embedder_category_id,
+            shard_docids,
             cellulite,
             documents,
         };
-        if this.get_version(&wtxn)?.is_none() && creation {
-            this.put_version(
-                &mut wtxn,
-                (constants::VERSION_MAJOR, constants::VERSION_MINOR, constants::VERSION_PATCH),
-            )?;
-            // The database before v1.29 defaulted to using arroy, so we
-            // need to set it explicitly because the new default is hannoy.
-            this.put_vector_store(&mut wtxn, VectorStoreBackend::Hannoy)?;
-        }
-        wtxn.commit()?;
 
         Index::set_creation_dates(&this.env, this.main, created_at, updated_at)?;
 
@@ -296,10 +513,10 @@ impl Index {
     pub fn new<P: AsRef<Path>>(
         options: heed::EnvOpenOptions<WithoutTls>,
         path: P,
-        creation: bool,
+        create_or_open: CreateOrOpen,
     ) -> Result<Index> {
         let now = time::OffsetDateTime::now_utc();
-        Self::new_with_creation_dates(options, path, now, now, creation)
+        Self::new_with_creation_dates(options, path, now, now, create_or_open)
     }
 
     /// Attempts to rollback the index at `path` to the version specified by `requested_version`.
@@ -313,63 +530,80 @@ impl Index {
         // optimistically check if the index is already at the requested version.
         let env = unsafe { options.open(path.as_ref()) }?;
         let rtxn = env.read_txn()?;
-        let Some(main) = env.database_options().name(db_name::MAIN).open(&rtxn)? else {
-            return Err(crate::Error::InternalError(crate::InternalError::DatabaseMissingEntry {
-                db_name: db_name::MAIN,
-                key: None,
-            }));
-        };
-        let rollback_version =
-            main.remap_types::<Str, VersionCodec>().get(&rtxn, main_key::VERSION_KEY)?;
-        if rollback_version == Some(requested_version) {
-            return Ok(RollbackOutcome::NoRollback);
+        let coa = env.open_databases_and_commit(rtxn, |dbo, rtxn| {
+            let Some(main) = dbo.database_options().name(db_name::MAIN).open(rtxn)? else {
+                return Err(crate::Error::InternalError(
+                    crate::InternalError::DatabaseMissingEntry {
+                        db_name: db_name::MAIN,
+                        key: None,
+                    },
+                ));
+            };
+            let rollback_version =
+                main.remap_types::<Str, VersionCodec>().get(rtxn, main_key::VERSION_KEY)?;
+            if rollback_version == Some(requested_version) {
+                return Ok(CommitOrAbort::Abort(Some(RollbackOutcome::NoRollback)));
+            }
+
+            // explicitly drop the environment before reopening it.
+            Ok(CommitOrAbort::<(), _>::Abort(None))
+        })?;
+
+        match coa {
+            CommitOrAbort::Commit(()) | CommitOrAbort::Abort(None) => (),
+            CommitOrAbort::Abort(Some(outcome)) => return Ok(outcome),
         }
 
-        // explicitly drop the environment before reopening it.
-        drop(rtxn);
         drop(env);
 
         // really need to rollback then...
         unsafe { options.flags(heed::EnvFlags::PREV_SNAPSHOT) };
         let env = unsafe { options.open(path) }?;
-        let mut wtxn = env.write_txn()?;
-        let Some(main) = env.database_options().name(db_name::MAIN).open(&wtxn)? else {
-            return Err(crate::Error::InternalError(crate::InternalError::DatabaseMissingEntry {
-                db_name: db_name::MAIN,
-                key: None,
-            }));
-        };
+        let wtxn = env.write_txn()?;
+        let coa = env.create_databases_and_commit(wtxn, |dbo, wtxn| {
+            let Some(main) = dbo.database_options().name(db_name::MAIN).open(wtxn)? else {
+                return Err(crate::Error::InternalError(
+                    crate::InternalError::DatabaseMissingEntry {
+                        db_name: db_name::MAIN,
+                        key: None,
+                    },
+                ));
+            };
 
-        let main = main.remap_key_type::<Str>();
+            let main = main.remap_key_type::<Str>();
 
-        let Some(rollback_version) =
-            main.remap_data_type::<VersionCodec>().get(&wtxn, main_key::VERSION_KEY)?
-        else {
-            return Ok(RollbackOutcome::VersionMismatch {
-                requested_version,
-                rollback_version: None,
-            });
-        };
+            let Some(rollback_version) =
+                main.remap_data_type::<VersionCodec>().get(wtxn, main_key::VERSION_KEY)?
+            else {
+                return Ok(CommitOrAbort::Abort(RollbackOutcome::VersionMismatch {
+                    requested_version,
+                    rollback_version: None,
+                }));
+            };
 
-        if requested_version != rollback_version {
-            return Ok(RollbackOutcome::VersionMismatch {
-                requested_version,
-                rollback_version: Some(rollback_version),
-            });
+            if requested_version != rollback_version {
+                return Ok(CommitOrAbort::Abort(RollbackOutcome::VersionMismatch {
+                    requested_version,
+                    rollback_version: Some(rollback_version),
+                }));
+            }
+
+            // this is a bit of a trick to force a change in the index
+            // which is necessary to actually discard the next snapshot, replacing it with this transaction.
+            let now = time::OffsetDateTime::now_utc();
+            main.remap_data_type::<SerdeJson<OffsetDateTime>>().put(
+                wtxn,
+                main_key::UPDATED_AT_KEY,
+                &OffsetDateTime(now),
+            )?;
+
+            Ok(CommitOrAbort::Commit(()))
+        })?;
+
+        match coa {
+            CommitOrAbort::Commit(()) => Ok(RollbackOutcome::Rollback),
+            CommitOrAbort::Abort(result) => Ok(result),
         }
-
-        // this is a bit of a trick to force a change in the index
-        // which is necessary to actually discard the next snapshot, replacing it with this transaction.
-        let now = time::OffsetDateTime::now_utc();
-        main.remap_data_type::<SerdeJson<OffsetDateTime>>().put(
-            &mut wtxn,
-            main_key::UPDATED_AT_KEY,
-            &OffsetDateTime(now),
-        )?;
-
-        wtxn.commit()?;
-
-        Ok(RollbackOutcome::Rollback)
     }
 
     fn set_creation_dates(
@@ -410,8 +644,74 @@ impl Index {
     }
 
     /// Returns the size used by the index without the cached pages.
-    pub fn used_size(&self) -> Result<u64> {
-        Ok(self.env.non_free_pages_size()?)
+    pub fn used_size(&self, rtxn: &RoTxn) -> Result<u64> {
+        let Index {
+            env: _,
+            main,
+            external_documents_ids,
+            word_docids,
+            exact_word_docids,
+            synonyms,
+            word_prefix_docids,
+            exact_word_prefix_docids,
+            word_pair_proximity_docids,
+            word_position_docids,
+            word_fid_docids,
+            field_id_word_count_docids,
+            word_prefix_position_docids,
+            word_prefix_fid_docids,
+            facet_id_exists_docids,
+            facet_id_is_null_docids,
+            facet_id_is_empty_docids,
+            facet_id_f64_docids,
+            facet_id_string_docids,
+            facet_id_normalized_string_strings,
+            facet_id_string_fst,
+            field_id_docid_facet_f64s,
+            field_id_docid_facet_strings,
+            embedder_category_id,
+            vector_store,
+            shard_docids,
+            cellulite,
+            documents,
+        } = self;
+
+        let total_size: usize = [
+            main.stat(rtxn)?,
+            external_documents_ids.stat(rtxn)?,
+            word_docids.stat(rtxn)?,
+            exact_word_docids.stat(rtxn)?,
+            synonyms.stat(rtxn)?,
+            word_prefix_docids.stat(rtxn)?,
+            exact_word_prefix_docids.stat(rtxn)?,
+            word_pair_proximity_docids.stat(rtxn)?,
+            word_position_docids.stat(rtxn)?,
+            word_fid_docids.stat(rtxn)?,
+            field_id_word_count_docids.stat(rtxn)?,
+            word_prefix_position_docids.stat(rtxn)?,
+            word_prefix_fid_docids.stat(rtxn)?,
+            facet_id_exists_docids.stat(rtxn)?,
+            facet_id_is_null_docids.stat(rtxn)?,
+            facet_id_is_empty_docids.stat(rtxn)?,
+            facet_id_f64_docids.stat(rtxn)?,
+            facet_id_string_docids.stat(rtxn)?,
+            facet_id_normalized_string_strings.stat(rtxn)?,
+            facet_id_string_fst.stat(rtxn)?,
+            field_id_docid_facet_f64s.stat(rtxn)?,
+            field_id_docid_facet_strings.stat(rtxn)?,
+            embedder_category_id.stat(rtxn)?,
+            vector_store.stat(rtxn)?,
+            shard_docids.stat(rtxn)?,
+            cellulite.item_db_stats(rtxn)?,
+            cellulite.cell_db_stats(rtxn)?,
+            cellulite.update_db_stats(rtxn)?,
+            cellulite.metadata_db_stats(rtxn)?,
+            documents.stat(rtxn)?,
+        ]
+        .iter()
+        .map(DatabaseStat::non_free_page_size)
+        .sum();
+        Ok(total_size as u64)
     }
 
     /// Returns the real size used by the index.
@@ -489,13 +789,6 @@ impl Index {
             .main
             .remap_types::<Str, SerdeJson<VectorStoreBackend>>()
             .get(rtxn, main_key::VECTOR_STORE_BACKEND)?)
-    }
-
-    pub(crate) fn delete_vector_store(&self, wtxn: &mut RwTxn<'_>) -> Result<bool> {
-        Ok(self
-            .main
-            .remap_types::<Str, SerdeJson<VectorStoreBackend>>()
-            .delete(wtxn, main_key::VECTOR_STORE_BACKEND)?)
     }
 
     /* documents ids */
@@ -609,7 +902,7 @@ impl Index {
 
     /// Returns the fields ids map with metadata.
     ///
-    /// This structure is not yet stored in the index, and is generated on the fly.
+    /// This structure is not yet stored in the index, and is generated on the fly, which can be costly.
     pub fn fields_ids_map_with_metadata(&self, rtxn: &RoTxn<'_>) -> Result<FieldIdMapWithMetadata> {
         Ok(FieldIdMapWithMetadata::new(
             self.fields_ids_map(rtxn)?,
@@ -635,15 +928,17 @@ impl Index {
     }
 
     /// Get the fieldids weights map which associates the field ids to their weights
-    pub fn fieldids_weights_map(&self, rtxn: &RoTxn<'_>) -> heed::Result<FieldidsWeightsMap> {
+    pub fn fieldids_weights_map(
+        &self,
+        rtxn: &RoTxn<'_>,
+        fields_ids_map: &FieldsIdsMap,
+    ) -> heed::Result<FieldidsWeightsMap> {
         self.main
             .remap_types::<Str, SerdeJson<_>>()
             .get(rtxn, main_key::FIELDIDS_WEIGHTS_MAP_KEY)?
             .map(Ok)
             .unwrap_or_else(|| {
-                Ok(FieldidsWeightsMap::from_field_id_map_without_searchable(
-                    &self.fields_ids_map(rtxn)?,
-                ))
+                Ok(FieldidsWeightsMap::from_field_id_map_without_searchable(fields_ids_map))
             })
     }
 
@@ -666,18 +961,19 @@ impl Index {
     pub fn searchable_fields_and_weights<'a>(
         &self,
         rtxn: &'a RoTxn<'a>,
+        fields_ids_map: &FieldsIdsMap,
     ) -> Result<Vec<(Cow<'a, str>, FieldId, Weight)>> {
-        let fid_map = self.fields_ids_map(rtxn)?;
-        let weight_map = self.fieldids_weights_map(rtxn)?;
-        let searchable = self.searchable_fields(rtxn)?;
+        let weight_map = self.fieldids_weights_map(rtxn, fields_ids_map)?;
+        let searchable = self.searchable_fields(rtxn, fields_ids_map)?;
 
         searchable
             .into_iter()
             .map(|field| -> Result<_> {
-                let fid = fid_map.id(&field).ok_or_else(|| FieldIdMapMissingEntry::FieldName {
-                    field_name: field.to_string(),
-                    process: "searchable_fields_and_weights",
-                })?;
+                let fid =
+                    fields_ids_map.id(&field).ok_or_else(|| FieldIdMapMissingEntry::FieldName {
+                        field_name: field.to_string(),
+                        process: "searchable_fields_and_weights",
+                    })?;
                 let weight = weight_map
                     .weight(fid)
                     .ok_or(InternalError::FieldidsWeightsMapMissingEntry { key: fid })?;
@@ -810,10 +1106,13 @@ impl Index {
     }
 
     /// Identical to `displayed_fields`, but returns the ids instead.
-    pub fn displayed_fields_ids(&self, rtxn: &RoTxn<'_>) -> Result<Option<Vec<FieldId>>> {
+    pub fn displayed_fields_ids(
+        &self,
+        rtxn: &RoTxn<'_>,
+        fields_ids_map: &FieldsIdsMap,
+    ) -> Result<Option<Vec<FieldId>>> {
         match self.displayed_fields(rtxn)? {
             Some(fields) => {
-                let fields_ids_map = self.fields_ids_map(rtxn)?;
                 let mut fields_ids = Vec::new();
                 for name in fields.into_iter() {
                     if let Some(field_id) = fields_ids_map.id(name) {
@@ -897,14 +1196,17 @@ impl Index {
     }
 
     /// Returns the searchable fields, those are the fields that are indexed,
-    pub fn searchable_fields<'t>(&self, rtxn: &'t RoTxn<'_>) -> heed::Result<Vec<Cow<'t, str>>> {
+    pub fn searchable_fields<'t>(
+        &self,
+        rtxn: &'t RoTxn<'_>,
+        fields_ids_map: &FieldsIdsMap,
+    ) -> heed::Result<Vec<Cow<'t, str>>> {
         self.main
             .remap_types::<Str, SerdeBincode<Vec<&'t str>>>()
             .get(rtxn, main_key::SEARCHABLE_FIELDS_KEY)?
             .map(|fields| Ok(fields.into_iter().map(Cow::Borrowed).collect()))
             .unwrap_or_else(|| {
-                Ok(self
-                    .fields_ids_map(rtxn)?
+                Ok(fields_ids_map
                     .names()
                     .filter(|name| !crate::is_faceted_by(name, RESERVED_VECTORS_FIELD_NAME))
                     .map(|field| Cow::Owned(field.to_string()))
@@ -913,9 +1215,12 @@ impl Index {
     }
 
     /// Identical to `searchable_fields`, but returns the ids instead.
-    pub fn searchable_fields_ids(&self, rtxn: &RoTxn<'_>) -> Result<Vec<FieldId>> {
-        let fields = self.searchable_fields(rtxn)?;
-        let fields_ids_map = self.fields_ids_map(rtxn)?;
+    pub fn searchable_fields_ids(
+        &self,
+        rtxn: &RoTxn<'_>,
+        fields_ids_map: &FieldsIdsMap,
+    ) -> Result<Vec<FieldId>> {
+        let fields = self.searchable_fields(rtxn, fields_ids_map)?;
         let mut fields_ids = Vec::new();
         for name in fields {
             if let Some(field_id) = fields_ids_map.id(&name) {
@@ -960,10 +1265,10 @@ impl Index {
     pub fn user_defined_searchable_fields_ids(
         &self,
         rtxn: &RoTxn<'_>,
+        fields_ids_map: &FieldsIdsMap,
     ) -> Result<Option<Vec<FieldId>>> {
         match self.user_defined_searchable_fields(rtxn)? {
             Some(fields) => {
-                let fields_ids_map = self.fields_ids_map(rtxn)?;
                 let mut fields_ids = Vec::new();
                 for name in fields {
                     if let Some(field_id) = fields_ids_map.id(name) {
@@ -1041,9 +1346,12 @@ impl Index {
     }
 
     /// Identical to `sortable_fields`, but returns ids instead.
-    pub fn sortable_fields_ids(&self, rtxn: &RoTxn<'_>) -> Result<HashSet<FieldId>> {
+    pub fn sortable_fields_ids(
+        &self,
+        rtxn: &RoTxn<'_>,
+        fields_ids_map: &FieldsIdsMap,
+    ) -> Result<HashSet<FieldId>> {
         let fields = self.sortable_fields(rtxn)?;
-        let fields_ids_map = self.fields_ids_map(rtxn)?;
         Ok(fields.into_iter().filter_map(|name| fields_ids_map.id(&name)).collect())
     }
 
@@ -1313,29 +1621,6 @@ impl Index {
 
     /* synonyms */
 
-    pub(crate) fn put_synonyms(
-        &self,
-        wtxn: &mut RwTxn<'_>,
-        synonyms: &HashMap<Vec<String>, Vec<Vec<String>>>,
-        user_defined_synonyms: &BTreeMap<String, Vec<String>>,
-    ) -> heed::Result<()> {
-        self.main.remap_types::<Str, SerdeBincode<_>>().put(
-            wtxn,
-            main_key::SYNONYMS_KEY,
-            synonyms,
-        )?;
-        self.main.remap_types::<Str, SerdeBincode<_>>().put(
-            wtxn,
-            main_key::USER_DEFINED_SYNONYMS_KEY,
-            user_defined_synonyms,
-        )
-    }
-
-    pub(crate) fn delete_synonyms(&self, wtxn: &mut RwTxn<'_>) -> heed::Result<bool> {
-        self.main.remap_key_type::<Str>().delete(wtxn, main_key::SYNONYMS_KEY)?;
-        self.main.remap_key_type::<Str>().delete(wtxn, main_key::USER_DEFINED_SYNONYMS_KEY)
-    }
-
     pub fn user_defined_synonyms(
         &self,
         rtxn: &RoTxn<'_>,
@@ -1347,24 +1632,20 @@ impl Index {
             .unwrap_or_default())
     }
 
-    pub fn synonyms(
+    pub fn put_user_defined_synonyms(
         &self,
-        rtxn: &RoTxn<'_>,
-    ) -> heed::Result<HashMap<Vec<String>, Vec<Vec<String>>>> {
-        Ok(self
-            .main
-            .remap_types::<Str, SerdeBincode<_>>()
-            .get(rtxn, main_key::SYNONYMS_KEY)?
-            .unwrap_or_default())
+        wtxn: &mut RwTxn<'_>,
+        user_defined_synonyms: &BTreeMap<String, Vec<String>>,
+    ) -> heed::Result<()> {
+        self.main.remap_types::<Str, SerdeBincode<_>>().put(
+            wtxn,
+            main_key::USER_DEFINED_SYNONYMS_KEY,
+            user_defined_synonyms,
+        )
     }
 
-    pub fn words_synonyms<S: AsRef<str>>(
-        &self,
-        rtxn: &RoTxn<'_>,
-        words: &[S],
-    ) -> heed::Result<Option<Vec<Vec<String>>>> {
-        let words: Vec<_> = words.iter().map(|s| s.as_ref().to_owned()).collect();
-        Ok(self.synonyms(rtxn)?.remove(&words))
+    pub fn delete_user_defined_synonyms(&self, wtxn: &mut RwTxn<'_>) -> heed::Result<bool> {
+        self.main.remap_key_type::<Str>().delete(wtxn, main_key::USER_DEFINED_SYNONYMS_KEY)
     }
 
     /* words prefixes fst */
@@ -1447,16 +1728,15 @@ impl Index {
     pub fn external_id_of<'a, 't: 'a>(
         &'a self,
         rtxn: &'t RoTxn<'t>,
+        fields_ids_map: &'a FieldsIdsMap,
         ids: impl IntoIterator<Item = DocumentId> + 'a,
     ) -> Result<impl IntoIterator<Item = Result<String>> + 'a> {
-        let fields = self.fields_ids_map(rtxn)?;
-
         // uses precondition "never called on an empty index"
         let primary_key = self.primary_key(rtxn)?.ok_or(InternalError::DatabaseMissingEntry {
             db_name: db_name::MAIN,
             key: Some(main_key::PRIMARY_KEY_KEY),
         })?;
-        let primary_key = PrimaryKey::new(primary_key, &fields).ok_or_else(|| {
+        let primary_key = PrimaryKey::new(primary_key, &fields_ids_map).ok_or_else(|| {
             InternalError::FieldIdMapMissingEntry(crate::FieldIdMapMissingEntry::FieldName {
                 field_name: primary_key.to_owned(),
                 process: "external_id_of",
@@ -1464,7 +1744,7 @@ impl Index {
         })?;
         Ok(self.iter_documents(rtxn, ids)?.map(move |entry| -> Result<_> {
             let (_docid, obkv) = entry?;
-            match primary_key.document_id(obkv, &fields)? {
+            match primary_key.document_id(obkv, &fields_ids_map)? {
                 Ok(document_id) => Ok(document_id),
                 Err(_) => Err(InternalError::DocumentsError(
                     crate::documents::Error::InvalidDocumentFormat,
@@ -1474,12 +1754,23 @@ impl Index {
         }))
     }
 
-    pub fn facets_distribution<'a>(&'a self, rtxn: &'a RoTxn<'a>) -> FacetDistribution<'a> {
-        FacetDistribution::new(rtxn, self)
+    pub fn facets_distribution<'a>(
+        &'a self,
+        rtxn: &'a RoTxn<'a>,
+        fields_ids_map: &'a FieldsIdsMap,
+    ) -> FacetDistribution<'a> {
+        FacetDistribution::new(rtxn, self, fields_ids_map)
     }
 
-    pub fn search<'a>(&'a self, rtxn: &'a RoTxn<'a>, progress: &'a Progress) -> Search<'a> {
-        Search::new(rtxn, self, progress)
+    pub fn search<'a>(
+        &'a self,
+        rtxn: &'a RoTxn<'a>,
+        index_uid: &'a str,
+        fields_ids_map: &'a FieldsIdsMap,
+        before_search: time::OffsetDateTime,
+        progress: &'a Progress,
+    ) -> Search<'a> {
+        Search::new(rtxn, self, fields_ids_map, index_uid, before_search, progress)
     }
 
     /// Returns the index creation time.
@@ -1616,10 +1907,13 @@ impl Index {
     }
 
     /// Returns the list of exact attributes field ids.
-    pub fn exact_attributes_ids(&self, txn: &RoTxn<'_>) -> Result<HashSet<FieldId>> {
+    pub fn exact_attributes_ids(
+        &self,
+        txn: &RoTxn<'_>,
+        fields_ids_map: &FieldsIdsMap,
+    ) -> Result<HashSet<FieldId>> {
         let attrs = self.exact_attributes(txn)?;
-        let fid_map = self.fields_ids_map(txn)?;
-        Ok(attrs.iter().filter_map(|attr| fid_map.id(attr)).collect())
+        Ok(attrs.iter().filter_map(|attr| fields_ids_map.id(attr)).collect())
     }
 
     /// Writes the exact attributes to the database.
@@ -1871,6 +2165,11 @@ impl Index {
         Ok(stats)
     }
 
+    /// A view of the list of docids per shard.
+    pub fn shard_docids(&self) -> DbShardDocids<'static> {
+        DbShardDocids::from_index(self)
+    }
+
     /// Check if the word is indexed in the index.
     ///
     /// This function checks if the word is indexed in the index by looking at the word_docids and exact_word_docids.
@@ -1892,6 +2191,7 @@ impl Index {
             external_documents_ids,
             word_docids,
             exact_word_docids,
+            synonyms,
             word_prefix_docids,
             exact_word_prefix_docids,
             word_pair_proximity_docids,
@@ -1911,6 +2211,7 @@ impl Index {
             field_id_docid_facet_strings,
             vector_store,
             embedder_category_id,
+            shard_docids,
             cellulite,
             documents,
         } = self;
@@ -1934,6 +2235,7 @@ impl Index {
             .insert("external_documents_ids", external_documents_ids.stat(rtxn).map(compute_size)?);
         sizes.insert("word_docids", word_docids.stat(rtxn).map(compute_size)?);
         sizes.insert("exact_word_docids", exact_word_docids.stat(rtxn).map(compute_size)?);
+        sizes.insert("synonyms", synonyms.stat(rtxn).map(compute_size)?);
         sizes.insert("word_prefix_docids", word_prefix_docids.stat(rtxn).map(compute_size)?);
         sizes.insert(
             "exact_word_prefix_docids",
@@ -1983,6 +2285,7 @@ impl Index {
         );
         sizes.insert("vector_store", vector_store.stat(rtxn).map(compute_size)?);
         sizes.insert("embedder_category_id", embedder_category_id.stat(rtxn).map(compute_size)?);
+        sizes.insert("shard_docids", shard_docids.stat(rtxn).map(compute_size)?);
         sizes.insert("documents", documents.stat(rtxn).map(compute_size)?);
 
         // Cellulite
@@ -1997,6 +2300,33 @@ impl Index {
         sizes.insert("cellulite_metadata", cellulite.metadata_db_stats(rtxn).map(compute_size)?);
 
         Ok(sizes)
+    }
+}
+
+/// The synonyms that are associated to the synonyms key
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssociatedSynonyms {
+    synonyms: Vec<String>,
+}
+
+impl AssociatedSynonyms {
+    pub fn new(synonyms: Vec<String>) -> AssociatedSynonyms {
+        AssociatedSynonyms { synonyms }
+    }
+
+    /// The original, unnormalized, unsplit, associated synonyms, e.g. "iphone".
+    pub fn original_synonyms(&self) -> impl Iterator<Item = &str> + '_ {
+        self.synonyms.iter().map(AsRef::as_ref)
+    }
+
+    /// The normalized and split associated synonyms, e.g.
+    pub fn synonyms(&self, tokenizer: &Tokenizer) -> Vec<Vec<String>> {
+        self.original_synonyms()
+            .filter_map(|s| {
+                let normalized = normalize(tokenizer, s);
+                Some(normalized).filter(|n| !n.is_empty())
+            })
+            .collect()
     }
 }
 
@@ -2033,8 +2363,8 @@ pub struct SearchParameters {
     pub ranking_score_threshold: Option<RankingScoreThreshold>,
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Deserr, ToSchema)]
-#[deserr(try_from(f64) = TryFrom::try_from -> InvalidSettingsRankingScoreThreshold)]
+#[routes::request(setting, no_error, try_from(f64) = TryFrom::try_from -> InvalidSettingsRankingScoreThreshold)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RankingScoreThreshold(f64);
 
 impl RankingScoreThreshold {
@@ -2084,11 +2414,11 @@ pub struct PrefixSettings {
     pub compute_prefixes: PrefixSearch,
 }
 
-/// This is unfortunately a duplication of the struct in <meilisearch/src/search/mod.rs>.
-/// The reason why it is duplicated is because milli cannot depend on meilisearch. It would be cyclic imports.
-#[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Deserr, ToSchema, Serialize, Deserialize)]
-#[deserr(rename_all = camelCase)]
-#[serde(rename_all = "camelCase")]
+// This is unfortunately a duplication of the struct in <meilisearch/src/search/mod.rs>.
+// The reason why it is duplicated is because milli cannot depend on meilisearch. It would be cyclic imports.
+/// Strategy used to match query terms within documents
+#[routes::request(no_error, setting)]
+#[derive(Default, Debug, Copy, Clone, PartialEq, Eq)]
 pub enum MatchingStrategy {
     /// Remove query words from last to first
     #[default]

@@ -1,8 +1,8 @@
 use std::collections::{BinaryHeap, HashMap};
 
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Value};
+use std::sync::LazyLock;
 
 use crate::aggregate_methods;
 use crate::analytics::{Aggregate, AggregateMethod};
@@ -59,6 +59,7 @@ impl<Method: AggregateMethod> SimilarAggregator<Method> {
             retrieve_vectors,
             show_ranking_score,
             show_ranking_score_details,
+            show_performance_details: _,
             filter,
             ranking_score_threshold,
         } = query;
@@ -68,7 +69,7 @@ impl<Method: AggregateMethod> SimilarAggregator<Method> {
         ret.total_received = 1;
 
         if let Some(ref filter) = filter {
-            static RE: Lazy<Regex> = Lazy::new(|| Regex::new("AND | OR").unwrap());
+            static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new("AND | OR").unwrap());
             ret.filter_total_number_of_criteria = 1;
 
             let syntax = match filter {
@@ -104,7 +105,13 @@ impl<Method: AggregateMethod> SimilarAggregator<Method> {
     }
 
     pub fn succeed(&mut self, result: &SimilarResult) {
-        let SimilarResult { id: _, hits: _, processing_time_ms, hits_info: _ } = result;
+        let SimilarResult {
+            id: _,
+            hits: _,
+            processing_time_ms,
+            hits_info: _,
+            performance_details: _,
+        } = result;
 
         self.total_succeeded = self.total_succeeded.saturating_add(1);
 

@@ -1,5 +1,3 @@
-mod error;
-
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::pin::Pin;
@@ -7,11 +5,10 @@ use std::pin::Pin;
 use actix_web::http::header::AUTHORIZATION;
 use actix_web::web::Data;
 use actix_web::FromRequest;
-pub use error::AuthenticationError;
 use futures::future::err;
 use futures::Future;
 use meilisearch_auth::{AuthController, AuthFilter};
-use meilisearch_types::error::{Code, ResponseError};
+use meilisearch_types::error::{AuthenticationError, Code, ResponseError};
 
 use self::policies::AuthError;
 
@@ -24,6 +21,10 @@ pub struct GuardedData<P, D> {
 impl<P, D> GuardedData<P, D> {
     pub fn filters(&self) -> &AuthFilter {
         &self.filters
+    }
+
+    pub fn into_inner(self) -> (D, AuthFilter) {
+        (self.data, self.filters)
     }
 
     async fn auth_bearer(
@@ -133,7 +134,7 @@ pub fn extract_token_from_request(
     }
 }
 
-pub trait Policy {
+pub trait Policy: Sized {
     fn authenticate(
         auth: Data<AuthController>,
         token: &str,
@@ -213,10 +214,7 @@ pub mod policies {
 
     /// Extracts the key id used to sign the payload, without performing any validation.
     fn extract_key_id(token: &str) -> Result<Uuid, AuthError> {
-        let mut validation = tenant_token_validation();
-        validation.insecure_disable_signature_validation();
-        let dummy_key = DecodingKey::from_secret(b"secret");
-        let token_data = decode::<Claims>(token, &dummy_key, &validation)?;
+        let token_data = jsonwebtoken::dangerous::insecure_decode(token)?;
 
         // get token fields without validating it.
         let Claims { api_key_uid, .. } = token_data.claims;
@@ -337,6 +335,22 @@ pub mod policies {
             }
 
             Ok(TenantTokenOutcome::Valid(uid, data.claims.search_rules))
+        }
+    }
+
+    pub struct DoubleActionPolicy<const A: u8, const B: u8>;
+
+    impl<const A: u8, const B: u8> Policy for DoubleActionPolicy<A, B> {
+        fn authenticate(
+            auth: Data<AuthController>,
+            token: &str,
+            index: Option<&str>,
+        ) -> Result<AuthFilter, AuthError> {
+            let filter_a = ActionPolicy::<A>::authenticate(auth.clone(), token, index)?;
+            let _filter_b = ActionPolicy::<B>::authenticate(auth, token, index)?;
+            // There is no point merging the filters here.
+            // Since they originate from the same API key, they will hold the same information.
+            Ok(filter_a)
         }
     }
 

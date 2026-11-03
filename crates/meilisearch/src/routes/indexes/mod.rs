@@ -8,36 +8,28 @@ use deserr::{DeserializeError, Deserr, ValuePointerRef};
 use index_scheduler::IndexScheduler;
 use meilisearch_types::deserr::query_params::Param;
 use meilisearch_types::deserr::{immutable_field_error, DeserrJsonError, DeserrQueryParamError};
-use meilisearch_types::error::deserr_codes::*;
+use meilisearch_types::error::{deserr_codes::*, AuthenticationError};
 use meilisearch_types::error::{Code, ResponseError};
-use meilisearch_types::facet_values_sort::FacetValuesSort;
 use meilisearch_types::index_uid::IndexUid;
-use meilisearch_types::milli::tokenizer::Language;
-use meilisearch_types::milli::{
-    self, AttributePatterns, FieldDistribution, FieldSortOrder, FilterFeatures,
-    FilterableAttributesFeatures, Index, MetadataBuilder, PatternMatch,
-};
+use meilisearch_types::milli::{self, FieldDistribution, Index};
 use meilisearch_types::tasks::KindWithContent;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 use time::OffsetDateTime;
 use tracing::debug;
-use utoipa::{IntoParams, OpenApi, ToSchema};
+use utoipa::{IntoParams, ToSchema};
 
-use super::{
-    get_task_id, Pagination, PaginationView, SummarizedTaskView, PAGINATION_DEFAULT_LIMIT,
-};
+use super::{Pagination, PaginationView, SummarizedTaskView, PAGINATION_DEFAULT_LIMIT};
 use crate::analytics::{Aggregate, Analytics};
 use crate::extractors::authentication::policies::*;
-use crate::extractors::authentication::{AuthenticationError, GuardedData};
-use crate::extractors::sequential_extractor::SeqHandler;
+use crate::extractors::authentication::GuardedData;
 use crate::proxy::{proxy, task_network_and_check_leader_and_version, Body};
-use crate::routes::is_dry_run;
-use crate::Opt;
 
 pub mod compact;
 pub mod documents;
 
 pub mod facet_search;
+mod fields;
+pub use fields::{ListFields, ListFieldsFilter};
 pub mod search;
 mod search_analytics;
 #[cfg(test)]
@@ -47,50 +39,28 @@ mod settings_analytics;
 pub mod similar;
 mod similar_analytics;
 
-#[derive(OpenApi)]
-#[openapi(
-    nest(
-        (path = "/", api = documents::DocumentsApi),
-        (path = "/", api = facet_search::FacetSearchApi),
-        (path = "/", api = similar::SimilarApi),
-        (path = "/", api = settings::SettingsApi),
-        (path = "/", api = compact::CompactApi),
+#[routes::routes(
+    routes(
+        "" => [get(list_indexes), post(create_index)],
+        "/{index_uid}" => [get(get_index), patch(update_index), delete(delete_index)],
+        "/{index_uid}/documents" => sub(documents::DocumentsApi),
+        "/{index_uid}/facet-search" => sub(facet_search::FacetSearchApi),
+        "/{index_uid}/similar" => sub(similar::SimilarApi),
+        "/{index_uid}/settings" => sub(settings::SettingsApi),
+        "/{index_uid}/compact" => sub(compact::CompactApi),
+        "/{index_uid}/search" => sub(search::SearchApi),
+        "/{index_uid}/stats" => get(get_index_stats),
+        "/{index_uid}/fields" => post(fields::post_index_fields),
     ),
-    paths(list_indexes, create_index, get_index, update_index, delete_index, get_index_stats),
+    tag = "Indexes",
     tags(
         (
             name = "Indexes",
             description = "An index is an entity that gathers a set of [documents](https://www.meilisearch.com/docs/learn/getting_started/documents) with its own [settings](https://www.meilisearch.com/docs/reference/api/settings). Learn more about indexes.",
-            external_docs(url = "https://www.meilisearch.com/docs/reference/api/indexes"),
         ),
     ),
 )]
 pub struct IndexesApi;
-
-pub fn configure(cfg: &mut web::ServiceConfig) {
-    cfg.service(
-        web::resource("")
-            .route(web::get().to(list_indexes))
-            .route(web::post().to(SeqHandler(create_index))),
-    )
-    .service(
-        web::scope("/{index_uid}")
-            .service(
-                web::resource("")
-                    .route(web::get().to(SeqHandler(get_index)))
-                    .route(web::patch().to(SeqHandler(update_index)))
-                    .route(web::delete().to(SeqHandler(delete_index))),
-            )
-            .service(web::resource("/stats").route(web::get().to(SeqHandler(get_index_stats))))
-            .service(web::resource("/fields").route(web::post().to(SeqHandler(post_index_fields))))
-            .service(web::scope("/documents").configure(documents::configure))
-            .service(web::scope("/search").configure(search::configure))
-            .service(web::scope("/facet-search").configure(facet_search::configure))
-            .service(web::scope("/similar").configure(similar::configure))
-            .service(web::scope("/settings").configure(settings::configure))
-            .service(web::scope("/compact").configure(compact::configure)),
-    );
-}
 
 /// An index containing searchable documents
 #[derive(Debug, Serialize, Clone, ToSchema)]
@@ -104,7 +74,7 @@ pub struct IndexView {
     /// Latest date of index update, represented in RFC 3339 format
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
-    /// Primary key of the index
+    /// [Primary key](https://www.meilisearch.com/docs/learn/getting_started/primary_key) of the index
     pub primary_key: Option<String>,
 }
 
@@ -126,12 +96,12 @@ impl IndexView {
 #[deserr(error = DeserrQueryParamError, rename_all = camelCase, deny_unknown_fields)]
 #[into_params(rename_all = "camelCase", parameter_in = Query)]
 pub struct ListIndexes {
-    /// The number of indexes to skip before starting to retrieve anything
-    #[param(value_type = Option<usize>, default, example = 100)]
+    /// The number of indexes to skip before starting to retrieve anything.
+    #[param(required = false, value_type = Option<usize>, default, example = 100)]
     #[deserr(default, error = DeserrQueryParamError<InvalidIndexOffset>)]
     pub offset: Param<usize>,
-    /// The number of indexes to retrieve
-    #[param(value_type = Option<usize>, default = 20, example = 1)]
+    /// The number of indexes to retrieve.
+    #[param(required = false, value_type = Option<usize>, default = 20, example = 1)]
     #[deserr(default = Param(PAGINATION_DEFAULT_LIMIT), error = DeserrQueryParamError<InvalidIndexLimit>)]
     pub limit: Param<usize>,
 }
@@ -144,15 +114,14 @@ impl ListIndexes {
 
 /// List indexes
 ///
-/// List all indexes.
-#[utoipa::path(
-    get,
-    path = "",
-    tag = "Indexes",
+/// Returns a paginated list of indexes. Use the `offset` and `limit` query parameters to page through results.
+#[routes::path(
+    summary = "List all indexes",
+    description = "Returns a paginated list of indexes. Use the `offset` and `limit` query parameters to page through results.",
     security(("Bearer" = ["indexes.get", "indexes.*", "*"])),
     params(ListIndexes),
     responses(
-        (status = 200, description = "Indexes are returned", body = PaginationView<IndexView>, content_type = "application/json", example = json!(
+        (status = 200, description = "Returns the list of indexes with pagination metadata.", body = PaginationView<IndexView>, content_type = "application/json", example = json!(
             {
                 "results": [
                     {
@@ -167,7 +136,7 @@ impl ListIndexes {
                 "total": 1
             }
         )),
-        (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "The Authorization header is missing. It must use the bearer authorization method.",
                 "code": "missing_authorization_header",
@@ -184,7 +153,7 @@ pub async fn list_indexes(
     debug!(parameters = ?paginate, "List indexes");
     let filters = index_scheduler.filters();
     let (total, indexes) =
-        index_scheduler.paginated_indexes_stats(filters, *paginate.offset, *paginate.limit)?;
+        index_scheduler.paginated_user_indexes_stats(filters, *paginate.offset, *paginate.limit)?;
     let indexes = indexes
         .into_iter()
         .map(|(name, stats)| IndexView {
@@ -201,17 +170,14 @@ pub async fn list_indexes(
 }
 
 /// Request body for creating a new index
-#[derive(Deserr, Serialize, Debug, ToSchema)]
-#[deserr(error = DeserrJsonError, rename_all = camelCase, deny_unknown_fields)]
-#[schema(rename_all = "camelCase")]
+#[routes::request(proxied)]
+#[derive(Debug)]
 pub struct IndexCreateRequest {
     /// Unique identifier for the index
-    #[schema(example = "movies")]
-    #[deserr(error = DeserrJsonError<InvalidIndexUid>, missing_field_error = DeserrJsonError::missing_index_uid)]
+    #[request(required, example = "movies", error = DeserrJsonError<InvalidIndexUid>, missing_field_error = DeserrJsonError::missing_index_uid)]
     uid: IndexUid,
-    /// Primary key of the index
-    #[schema(example = "id")]
-    #[deserr(default, error = DeserrJsonError<InvalidIndexPrimaryKey>)]
+    /// [Primary key](https://www.meilisearch.com/docs/learn/getting_started/primary_key) of the index
+    #[request(default, example = "id", error = DeserrJsonError<InvalidIndexPrimaryKey>)]
     primary_key: Option<String>,
 }
 
@@ -236,15 +202,14 @@ impl Aggregate for IndexCreatedAggregate {
 
 /// Create index
 ///
-/// Create an index.
-#[utoipa::path(
-    post,
-    path = "",
-    tag = "Indexes",
+/// Create a new index with an optional [primary key](https://www.meilisearch.com/docs/learn/getting_started/primary_key).
+///
+/// If no primary key is provided, Meilisearch will [infer one](https://www.meilisearch.com/docs/learn/getting_started/primary_key#meilisearch-guesses-your-primary-key) from the first batch of documents.
+#[routes::path(
     security(("Bearer" = ["indexes.create", "indexes.*", "*"])),
     request_body = IndexCreateRequest,
     responses(
-        (status = 200, description = "Task successfully enqueued", body = SummarizedTaskView, content_type = "application/json", example = json!(
+        (status = 202, description = "Task successfully enqueued.", body = SummarizedTaskView, content_type = "application/json", example = json!(
             {
                 "taskUid": 147,
                 "indexUid": "movies",
@@ -253,7 +218,7 @@ impl Aggregate for IndexCreatedAggregate {
                 "enqueuedAt": "2024-08-08T17:05:55.791772Z"
             }
         )),
-        (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "The Authorization header is missing. It must use the bearer authorization method.",
                 "code": "missing_authorization_header",
@@ -267,7 +232,6 @@ pub async fn create_index(
     index_scheduler: GuardedData<ActionPolicy<{ actions::INDEXES_CREATE }>, Data<IndexScheduler>>,
     body: AwebJson<IndexCreateRequest, DeserrJsonError>,
     req: HttpRequest,
-    opt: web::Data<Opt>,
     analytics: web::Data<Analytics>,
 ) -> Result<HttpResponse, ResponseError> {
     debug!(parameters = ?body, "Create index");
@@ -288,11 +252,9 @@ pub async fn create_index(
             index_uid: uid.to_string(),
             primary_key: primary_key.clone(),
         };
-        let tuid = get_task_id(&req, &opt)?;
-        let dry_run = is_dry_run(&req, &opt)?;
         let scheduler = index_scheduler.clone();
         let mut task = tokio::task::spawn_blocking(move || {
-            scheduler.register_with_custom_metadata(task, tuid, None, dry_run, task_network)
+            scheduler.register_with_custom_metadata(task, None, task_network)
         })
         .await??;
 
@@ -336,15 +298,12 @@ fn deny_immutable_fields_index(
 
 /// Get index
 ///
-/// Get information about an index.
-#[utoipa::path(
-    get,
-    path = "/{indexUid}",
-    tag = "Indexes",
+/// Retrieve the metadata of a single index: its uid, [primary key](https://www.meilisearch.com/docs/learn/getting_started/primary_key), and creation/update timestamps.
+#[routes::path(
     security(("Bearer" = ["indexes.get", "indexes.*", "*"])),
-    params(("indexUid", example = "movies", description = "Index Unique Identifier", nullable = false)),
+    params(("index_uid" = String, example = "movies", description = "Unique identifier of the index.", nullable = false)),
     responses(
-        (status = 200, description = "The index is returned", body = IndexView, content_type = "application/json", example = json!(
+        (status = 200, description = "The index is returned.", body = IndexView, content_type = "application/json", example = json!(
             {
                 "uid": "movies",
                 "primaryKey": "movie_id",
@@ -352,7 +311,7 @@ fn deny_immutable_fields_index(
                 "updatedAt": "2019-11-20T09:40:33.711324Z"
             }
         )),
-        (status = 404, description = "Index not found", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 404, description = "Index not found.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "Index `movies` not found.",
                 "code": "index_not_found",
@@ -360,7 +319,7 @@ fn deny_immutable_fields_index(
                 "link": "https://docs.meilisearch.com/errors#index_not_found"
             }
         )),
-        (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "The Authorization header is missing. It must use the bearer authorization method.",
                 "code": "missing_authorization_header",
@@ -376,7 +335,8 @@ pub async fn get_index(
 ) -> Result<HttpResponse, ResponseError> {
     let index_uid = IndexUid::try_from(index_uid.into_inner())?;
 
-    let index = index_scheduler.index(&index_uid)?;
+    let auth_filter = index_scheduler.filters();
+    let index = index_scheduler.user_index(&index_uid, auth_filter)?;
     let index_view = IndexView::new(index_uid.into_inner(), &index)?;
 
     debug!(returns = ?index_view, "Get index");
@@ -404,32 +364,28 @@ impl Aggregate for IndexUpdatedAggregate {
 }
 
 /// Request body for updating an existing index
-#[derive(Deserr, Serialize, Debug, ToSchema)]
-#[deserr(error = DeserrJsonError, rename_all = camelCase, deny_unknown_fields = deny_immutable_fields_index)]
-#[schema(rename_all = "camelCase")]
+#[routes::request(deny_unknown_fields = deny_immutable_fields_index, proxied)]
+#[derive(Debug)]
 pub struct UpdateIndexRequest {
-    /// New primary key of the index
-    #[deserr(default, error = DeserrJsonError<InvalidIndexPrimaryKey>)]
+    /// New [primary key](https://www.meilisearch.com/docs/learn/getting_started/primary_key) of the index
+    #[request(default, error = DeserrJsonError<InvalidIndexPrimaryKey>)]
     primary_key: Option<String>,
     /// New uid for the index (for renaming)
-    #[deserr(default, error = DeserrJsonError<InvalidIndexUid>)]
+    #[request(default, error = DeserrJsonError<InvalidIndexUid>)]
     uid: Option<String>,
 }
 
 /// Update index
 ///
-/// Update the `primaryKey` of an index.
-/// Return an error if the index doesn't exists yet or if it contains
-/// documents.
-#[utoipa::path(
-    patch,
-    path = "/{indexUid}",
-    tag = "Indexes",
+/// Update the [primary key](https://www.meilisearch.com/docs/learn/getting_started/primary_key) or uid of an index.
+///
+/// Returns an error if the index does not exist or if it already contains documents ([primary key](https://www.meilisearch.com/docs/learn/getting_started/primary_key) cannot be changed in that case).
+#[routes::path(
     security(("Bearer" = ["indexes.update", "indexes.*", "*"])),
-    params(("indexUid", example = "movies", description = "Index Unique Identifier", nullable = false)),
+    params(("index_uid" = String, example = "movies", description = "Unique identifier of the index.", nullable = false)),
     request_body = UpdateIndexRequest,
     responses(
-        (status = ACCEPTED, description = "Task successfully enqueued", body = SummarizedTaskView, content_type = "application/json", example = json!(
+        (status = ACCEPTED, description = "Task successfully enqueued.", body = SummarizedTaskView, content_type = "application/json", example = json!(
             {
                 "taskUid": 0,
                 "indexUid": "movies",
@@ -438,12 +394,20 @@ pub struct UpdateIndexRequest {
                 "enqueuedAt": "2021-01-01T09:39:00.000000Z"
             }
         )),
-        (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "The Authorization header is missing. It must use the bearer authorization method.",
                 "code": "missing_authorization_header",
                 "type": "auth",
                 "link": "https://docs.meilisearch.com/errors#missing_authorization_header"
+            }
+        )),
+        (status = 404, description = "Index not found.", body = ResponseError, content_type = "application/json", example = json!(
+            {
+                "message": "Index `movies` not found.",
+                "code": "index_not_found",
+                "type": "invalid_request",
+                "link": "https://docs.meilisearch.com/errors#index_not_found"
             }
         )),
     )
@@ -453,7 +417,6 @@ pub async fn update_index(
     index_uid: web::Path<String>,
     body: AwebJson<UpdateIndexRequest, DeserrJsonError>,
     req: HttpRequest,
-    opt: web::Data<Opt>,
     analytics: web::Data<Analytics>,
 ) -> Result<HttpResponse, ResponseError> {
     debug!(parameters = ?body, "Update index");
@@ -480,11 +443,9 @@ pub async fn update_index(
         new_index_uid: body.uid.clone(),
     };
 
-    let uid = get_task_id(&req, &opt)?;
-    let dry_run = is_dry_run(&req, &opt)?;
     let scheduler = index_scheduler.clone();
     let mut task = tokio::task::spawn_blocking(move || {
-        scheduler.register_with_custom_metadata(task, uid, None, dry_run, task_network)
+        scheduler.register_with_custom_metadata(task, None, task_network)
     })
     .await??;
 
@@ -509,15 +470,12 @@ pub async fn update_index(
 
 /// Delete index
 ///
-/// Delete an index.
-#[utoipa::path(
-    delete,
-    path = "/{indexUid}",
-    tag = "Indexes",
+/// Permanently delete an index and all its documents, settings, and task history.
+#[routes::path(
     security(("Bearer" = ["indexes.delete", "indexes.*", "*"])),
-    params(("indexUid", example = "movies", description = "Index Unique Identifier", nullable = false)),
+    params(("index_uid" = String, example = "movies", description = "Unique identifier of the index.", nullable = false)),
     responses(
-        (status = ACCEPTED, description = "Task successfully enqueued", body = SummarizedTaskView, content_type = "application/json", example = json!(
+        (status = ACCEPTED, description = "Task successfully enqueued.", body = SummarizedTaskView, content_type = "application/json", example = json!(
             {
                 "taskUid": 0,
                 "indexUid": "movies",
@@ -526,12 +484,20 @@ pub async fn update_index(
                 "enqueuedAt": "2021-01-01T09:39:00.000000Z"
             }
         )),
-        (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "The Authorization header is missing. It must use the bearer authorization method.",
                 "code": "missing_authorization_header",
                 "type": "auth",
                 "link": "https://docs.meilisearch.com/errors#missing_authorization_header"
+            }
+        )),
+        (status = 404, description = "Index not found.", body = ResponseError, content_type = "application/json", example = json!(
+            {
+                "message": "Index `movies` not found.",
+                "code": "index_not_found",
+                "type": "invalid_request",
+                "link": "https://docs.meilisearch.com/errors#index_not_found"
             }
         )),
     )
@@ -540,19 +506,16 @@ pub async fn delete_index(
     index_scheduler: GuardedData<ActionPolicy<{ actions::INDEXES_DELETE }>, Data<IndexScheduler>>,
     index_uid: web::Path<String>,
     req: HttpRequest,
-    opt: web::Data<Opt>,
 ) -> Result<HttpResponse, ResponseError> {
     let network = index_scheduler.network();
     let task_network = task_network_and_check_leader_and_version(&req, &network)?;
 
     let index_uid = IndexUid::try_from(index_uid.into_inner())?;
     let task = KindWithContent::IndexDeletion { index_uid: index_uid.clone().into_inner() };
-    let uid = get_task_id(&req, &opt)?;
-    let dry_run = is_dry_run(&req, &opt)?;
     let scheduler = index_scheduler.clone();
 
     let mut task = tokio::task::spawn_blocking(move || {
-        scheduler.register_with_custom_metadata(task, uid, None, dry_run, task_network)
+        scheduler.register_with_custom_metadata(task, None, task_network)
     })
     .await??;
 
@@ -568,18 +531,64 @@ pub async fn delete_index(
     Ok(HttpResponse::Accepted().json(task))
 }
 
+#[derive(Serialize, Debug, ToSchema)]
+#[serde(untagged, rename_all = "camelCase")]
+#[schema(rename_all = "camelCase")]
+pub enum Size {
+    /// Size as an integer, in bytes
+    Raw(u64),
+    /// Size as a human-readable string with an appropriate unit.
+    Human(String),
+}
+
+impl From<Size> for serde_json::Value {
+    fn from(value: Size) -> Self {
+        match value {
+            Size::Raw(bytes) => serde_json::Value::Number(serde_json::Number::from(bytes)),
+            Size::Human(human) => serde_json::Value::String(human),
+        }
+    }
+}
+
+impl Size {
+    pub fn new(bytes: u64, format: SizeFormat) -> Self {
+        use byte_unit::Byte;
+        use byte_unit::UnitType::Binary;
+
+        match format {
+            SizeFormat::Human => {
+                let size = Byte::from_u64(bytes).get_appropriate_unit(Binary);
+                Self::Human(format!("{size:#.2}"))
+            }
+            SizeFormat::Raw => Self::Raw(bytes),
+        }
+    }
+}
+
 /// Stats of an `Index`, as known to the `stats` route.
 #[derive(Serialize, Debug, ToSchema)]
 #[serde(rename_all = "camelCase")]
+#[schema(rename_all = "camelCase")]
 pub struct IndexStats {
     /// Number of documents in the index
     pub number_of_documents: u64,
+    /// Size of the index' DB, in bytes.
+    pub index_size: Size,
+    /// Size of the used pages of the index' DB, in bytes.
+    pub used_index_size: Size,
     /// Size of the documents database, in bytes.
-    pub raw_document_db_size: u64,
+    pub raw_document_db_size: Size,
     /// Average size of a document in the documents database.
-    pub avg_document_size: u64,
+    pub avg_document_size: Size,
     /// Whether or not the index is currently ingesting document
     pub is_indexing: bool,
+    /// Size of all the internal databases for the index.
+    ///
+    /// Database names can change from version to version.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    #[schema(value_type = HashMap<String, Size>)]
+    // serde_json::Map<String, Size> is not Serialize, so we convert the Size to a serde_json::Value
+    pub internal_database_sizes: serde_json::Map<String, serde_json::Value>,
     /// Number of embeddings in the index
     #[serde(skip_serializing_if = "Option::is_none")]
     pub number_of_embeddings: Option<u64>,
@@ -592,36 +601,76 @@ pub struct IndexStats {
     pub field_distribution: FieldDistribution,
 }
 
-impl From<index_scheduler::IndexStats> for IndexStats {
-    fn from(stats: index_scheduler::IndexStats) -> Self {
-        IndexStats {
-            number_of_documents: stats
-                .inner_stats
-                .number_of_documents
-                .unwrap_or(stats.inner_stats.documents_database_stats.number_of_entries()),
-            raw_document_db_size: stats.inner_stats.documents_database_stats.total_size(),
-            avg_document_size: stats.inner_stats.documents_database_stats.average_value_size(),
-            is_indexing: stats.is_indexing,
-            number_of_embeddings: stats.inner_stats.number_of_embeddings,
-            number_of_embedded_documents: stats.inner_stats.number_of_embedded_documents,
-            field_distribution: stats.inner_stats.field_distribution,
+#[derive(Copy, Clone, Debug, Serialize, Deserr, ToSchema)]
+#[serde(rename_all = "camelCase")]
+#[deserr(rename_all = camelCase)]
+#[schema(rename_all = "camelCase")]
+pub enum SizeFormat {
+    /// Format sizes as a human-readable string with an appropriate unit.
+    Human,
+    /// Format sizes as a number of bytes.
+    Raw,
+}
+
+impl IndexStats {
+    pub fn from_db_index_stats(
+        db_index_stats: index_scheduler::IndexStats,
+        format: SizeFormat,
+        with_internal_database_sizes: bool,
+    ) -> Self {
+        let index_scheduler::IndexStats {
+            is_indexing,
+            inner_stats:
+                index_scheduler::InnerIndexStats {
+                    documents_database_stats,
+                    number_of_documents,
+                    database_size,
+                    internal_database_sizes,
+                    number_of_embeddings,
+                    number_of_embedded_documents,
+                    used_database_size,
+                    primary_key: _,
+                    field_distribution,
+                    created_at: _,
+                    updated_at: _,
+                },
+        } = db_index_stats;
+
+        Self {
+            number_of_documents: number_of_documents
+                .unwrap_or(documents_database_stats.number_of_entries()),
+            index_size: Size::new(database_size, format),
+            used_index_size: Size::new(used_database_size, format),
+            raw_document_db_size: Size::new(documents_database_stats.total_size(), format),
+            avg_document_size: Size::new(documents_database_stats.average_value_size(), format),
+            internal_database_sizes: if with_internal_database_sizes {
+                internal_database_sizes
+                    .into_iter()
+                    .map(|(dbname, size)| (dbname, Size::new(size, format).into()))
+                    .collect()
+            } else {
+                Default::default()
+            },
+            is_indexing,
+            number_of_embeddings,
+            number_of_embedded_documents,
+            field_distribution,
         }
     }
 }
 
 /// Get stats of index
 ///
-/// Get the stats of an index.
-#[utoipa::path(
-    get,
-    path = "/{indexUid}/stats",
-    tag = "Stats",
+/// Return statistics for a single index: document count, database size, indexing status, and field distribution.
+#[routes::path(
     security(("Bearer" = ["stats.get", "stats.*", "*"])),
-    params(("indexUid", example = "movies", description = "Index Unique Identifier", nullable = false)),
+    params(("index_uid" = String, example = "movies", description = "Unique identifier of the index.", nullable = false), GetIndexStatsParams),
     responses(
-        (status = OK, description = "The stats of the index", body = IndexStats, content_type = "application/json", example = json!(
+        (status = OK, description = "The stats of the index.", body = IndexStats, content_type = "application/json", example = json!(
             {
                 "numberOfDocuments": 10,
+                "indexSize": 1572864,
+                "usedIndexSize": 524288,
                 "rawDocumentDbSize": 10,
                 "avgDocumentSize": 10,
                 "numberOfEmbeddings": 10,
@@ -633,7 +682,7 @@ impl From<index_scheduler::IndexStats> for IndexStats {
                 }
             }
         )),
-        (status = 404, description = "Index not found", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 404, description = "Index not found.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "Index `movies` not found.",
                 "code": "index_not_found",
@@ -641,7 +690,7 @@ impl From<index_scheduler::IndexStats> for IndexStats {
                 "link": "https://docs.meilisearch.com/errors#index_not_found"
             }
         )),
-        (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "The Authorization header is missing. It must use the bearer authorization method.",
                 "code": "missing_authorization_header",
@@ -653,236 +702,40 @@ impl From<index_scheduler::IndexStats> for IndexStats {
 )]
 pub async fn get_index_stats(
     index_scheduler: GuardedData<ActionPolicy<{ actions::STATS_GET }>, Data<IndexScheduler>>,
+    params: AwebQueryParameter<GetIndexStatsParams, DeserrQueryParamError>,
     index_uid: web::Path<String>,
 ) -> Result<HttpResponse, ResponseError> {
     let index_uid = IndexUid::try_from(index_uid.into_inner())?;
-    let stats = IndexStats::from(index_scheduler.index_stats(&index_uid)?);
+
+    let GetIndexStatsParams {
+        show_internal_database_sizes: Param(show_internal_database_sizes),
+        size_format,
+    } = params.into_inner();
+
+    let stats = IndexStats::from_db_index_stats(
+        index_scheduler.user_index_stats(&index_uid)?,
+        size_format.unwrap_or(SizeFormat::Raw), // default to `raw` for backcompat.
+        show_internal_database_sizes,
+    );
 
     debug!(returns = ?stats, "Get index stats");
     Ok(HttpResponse::Ok().json(stats))
 }
 
-#[derive(Debug, Serialize, Clone, Copy, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct Field<'a> {
-    pub name: &'a str,
-    pub displayed: FieldDisplayConfig,
-    pub searchable: FieldSearchConfig,
-    pub sortable: FieldSortableConfig,
-    pub distinct: FieldDistinctConfig,
-    pub ranking_rule: FieldRankingRuleConfig,
-    pub filterable: FieldFilterableConfig,
-    pub localized: FieldLocalizedConfig<'a>,
-}
+#[derive(Debug, Deserr, IntoParams)]
+#[deserr(error = DeserrQueryParamError, rename_all = camelCase, deny_unknown_fields)]
+#[into_params(rename_all = "camelCase", parameter_in = Query)]
+pub struct GetIndexStatsParams {
+    /// If `true`, adds `internalDatabaseSizes` to the response.
+    #[deserr(default, error = DeserrQueryParamError<InvalidStatsShowInternalDatabaseSizes>)]
+    #[param(required = false, value_type = bool, example = false)]
+    pub show_internal_database_sizes: Param<bool>,
 
-#[derive(Debug, Serialize, Clone, Copy, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct FieldDisplayConfig {
-    pub enabled: bool,
-}
-
-#[derive(Debug, Serialize, Clone, Copy, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct FieldSearchConfig {
-    pub enabled: bool,
-}
-
-#[derive(Debug, Serialize, Clone, Copy, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct FieldSortableConfig {
-    pub enabled: bool,
-}
-
-#[derive(Debug, Serialize, Clone, Copy, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct FieldRankingRuleConfig {
-    pub enabled: bool,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_field_sort_order"
-    )]
-    #[schema(value_type = Vec<String>)]
-    pub order: Option<FieldSortOrder>,
-}
-
-fn serialize_field_sort_order<S: Serializer>(
-    value: &Option<FieldSortOrder>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    if let Some(value) = value {
-        match value {
-            FieldSortOrder::Asc => serializer.serialize_str("asc"),
-            FieldSortOrder::Desc => serializer.serialize_str("desc"),
-        }
-    } else {
-        serializer.serialize_none()
-    }
-}
-
-#[derive(Debug, Serialize, Clone, Copy, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct FieldDistinctConfig {
-    pub enabled: bool,
-}
-
-#[derive(Debug, Serialize, Clone, Copy, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct FieldFilterableConfig {
-    pub enabled: bool,
-    pub sort_by: FacetValuesSort,
-    pub facet_search: bool,
-    pub equality: bool,
-    pub comparison: bool,
-}
-
-#[derive(Debug, Serialize, Clone, Copy, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct FieldLocalizedConfig<'a> {
-    #[schema(value_type = Vec<String>)]
-    pub locales: &'a [Language],
-}
-
-#[derive(Deserr, Debug, Clone, ToSchema)]
-#[deserr(error = DeserrJsonError, rename_all = camelCase, deny_unknown_fields)]
-pub struct ListFields {
-    #[deserr(default, error = DeserrJsonError<InvalidIndexOffset>)]
-    pub offset: usize,
-    #[deserr(default = PAGINATION_DEFAULT_LIMIT, error = DeserrJsonError<InvalidIndexLimit>)]
-    pub limit: usize,
-    #[deserr(default, error = DeserrJsonError<InvalidIndexFieldsFilter>)]
-    pub filter: Option<ListFieldsFilter>,
-}
-
-impl ListFields {
-    fn apply_filter(&self, field: &Field) -> bool {
-        if let Some(filter) = &self.filter {
-            if let Some(patterns) = &filter.attribute_patterns {
-                if matches!(patterns.match_str(field.name), PatternMatch::NoMatch) {
-                    return false;
-                }
-            }
-
-            if let Some(displayed) = &filter.displayed {
-                if *displayed != field.displayed.enabled {
-                    return false;
-                }
-            }
-
-            if let Some(searchable) = &filter.searchable {
-                if *searchable != field.searchable.enabled {
-                    return false;
-                }
-            }
-
-            if let Some(sortable) = &filter.sortable {
-                if *sortable != field.sortable.enabled {
-                    return false;
-                }
-            }
-
-            if let Some(distinct) = &filter.distinct {
-                if *distinct != field.distinct.enabled {
-                    return false;
-                }
-            }
-
-            if let Some(ranking_rule) = &filter.ranking_rule {
-                if *ranking_rule != field.ranking_rule.enabled {
-                    return false;
-                }
-            }
-
-            if let Some(filterable) = &filter.filterable {
-                if *filterable != field.filterable.enabled {
-                    return false;
-                }
-            }
-
-            return true;
-        }
-
-        true
-    }
-}
-
-#[derive(Deserr, Debug, Clone, ToSchema)]
-#[deserr(error = DeserrJsonError<InvalidIndexFieldsFilter>, rename_all = camelCase, deny_unknown_fields)]
-pub struct ListFieldsFilter {
-    #[deserr(default, error = DeserrJsonError<InvalidIndexFieldsFilterAttributePatterns>)]
-    pub attribute_patterns: Option<AttributePatterns>,
-    #[deserr(default, error = DeserrJsonError<InvalidIndexFieldsFilterDisplayed>)]
-    pub displayed: Option<bool>,
-    #[deserr(default, error = DeserrJsonError<InvalidIndexFieldsFilterSearchable>)]
-    pub searchable: Option<bool>,
-    #[deserr(default, error = DeserrJsonError<InvalidIndexFieldsFilterSortable>)]
-    pub sortable: Option<bool>,
-    #[deserr(default, error = DeserrJsonError<InvalidIndexFieldsFilterDistinct>)]
-    pub distinct: Option<bool>,
-    #[deserr(default, error = DeserrJsonError<InvalidIndexFieldsFilterRankingRule>)]
-    pub ranking_rule: Option<bool>,
-    #[deserr(default, error = DeserrJsonError<InvalidIndexFieldsFilterFilterable>)]
-    pub filterable: Option<bool>,
-}
-
-#[utoipa::path(
-    post,
-    path = "/{indexUid}/fields",
-    tag = "Fields",
-    security(("Bearer" = ["fields.post", "fields.*", "*"])),
-    params(("indexUid", example = "movies", description = "Index Unique Identifier", nullable = false)),
-    request_body = ListFields,
-)]
-pub async fn post_index_fields(
-    index_scheduler: GuardedData<ActionPolicy<{ actions::FIELDS_POST }>, Data<IndexScheduler>>,
-    index_uid: web::Path<String>,
-    body: AwebJson<ListFields, DeserrJsonError>,
-) -> Result<HttpResponse, ResponseError> {
-    let index = index_scheduler.index(index_uid.as_str())?;
-    let rtxn = index.read_txn()?;
-    let builder = MetadataBuilder::from_index(&index, &rtxn)?;
-    let fields = builder
-        .fields_metadata()
-        .iter()
-        .filter_map(|(name, metadata)| {
-            let FilterableAttributesFeatures { facet_search, filter } =
-                metadata.filterable_attributes_features(builder.filterable_attributes());
-            let FilterFeatures { equality, comparison } = filter;
-            let is_filterable = equality || comparison || facet_search;
-
-            let locales = builder
-                .localized_attributes_rules()
-                .and_then(|rules| metadata.locales(rules))
-                .unwrap_or_default();
-
-            let field = Field {
-                name,
-                displayed: FieldDisplayConfig { enabled: metadata.displayed },
-                searchable: FieldSearchConfig { enabled: metadata.searchable.is_some() },
-                sortable: FieldSortableConfig { enabled: metadata.sortable },
-                distinct: FieldDistinctConfig { enabled: metadata.distinct },
-                ranking_rule: FieldRankingRuleConfig {
-                    enabled: metadata.is_asc_desc(),
-                    order: metadata.asc_desc,
-                },
-                filterable: FieldFilterableConfig {
-                    enabled: is_filterable,
-                    sort_by: metadata.sort_by.into(),
-                    facet_search,
-                    equality,
-                    comparison,
-                },
-                localized: FieldLocalizedConfig { locales },
-            };
-
-            if !body.0.apply_filter(&field) {
-                return None;
-            }
-
-            Some(field)
-        })
-        .skip(body.0.offset)
-        .take(body.0.limit)
-        .collect::<Vec<_>>();
-
-    Ok(HttpResponse::Ok().json(fields))
+    /// Specify how to format the sizes:
+    ///
+    /// - `"raw"` (default): format sizes as a number of bytes
+    /// - `"human"`: format sizes as a human-readable string with an appropriate unit.
+    #[deserr(default, error = DeserrQueryParamError<InvalidStatsSizeFormat>)]
+    #[param(required = false, example = "human")]
+    pub size_format: Option<SizeFormat>,
 }

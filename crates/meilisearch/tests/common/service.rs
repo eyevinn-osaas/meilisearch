@@ -8,6 +8,7 @@ use actix_web::http::StatusCode;
 use actix_web::test;
 use actix_web::test::TestRequest;
 use actix_web::web::Data;
+use http_client::policy::IpPolicy;
 use index_scheduler::IndexScheduler;
 use meilisearch::analytics::Analytics;
 use meilisearch::personalization::PersonalizationService;
@@ -50,8 +51,16 @@ impl Service {
         body: impl AsRef<str>,
         headers: Vec<(&str, &str)>,
     ) -> (Value, StatusCode) {
-        let mut req =
-            test::TestRequest::post().uri(url.as_ref()).set_payload(body.as_ref().to_string());
+        self.post_raw(url, body.as_ref().to_string(), headers).await
+    }
+
+    pub async fn post_raw(
+        &self,
+        url: impl AsRef<str>,
+        body: impl Into<bytes::Bytes>,
+        headers: Vec<(&str, &str)>,
+    ) -> (Value, StatusCode) {
+        let mut req = test::TestRequest::post().uri(url.as_ref()).set_payload(body);
         for header in headers {
             req = req.insert_header(header);
         }
@@ -74,8 +83,17 @@ impl Service {
         body: impl AsRef<str>,
         headers: Vec<(&str, &str)>,
     ) -> (Value, StatusCode) {
-        let mut req =
-            test::TestRequest::put().uri(url.as_ref()).set_payload(body.as_ref().to_string());
+        self.put_raw(url, body.as_ref().to_string(), headers).await
+    }
+
+    /// Send a test put request from a bytes.
+    pub async fn put_raw(
+        &self,
+        url: impl AsRef<str>,
+        body: impl Into<bytes::Bytes>,
+        headers: Vec<(&str, &str)>,
+    ) -> (Value, StatusCode) {
+        let mut req = test::TestRequest::put().uri(url.as_ref()).set_payload(body);
         for header in headers {
             req = req.insert_header(header);
         }
@@ -93,14 +111,13 @@ impl Service {
         self.request(req).await
     }
 
-    pub async fn patch_str(
+    pub async fn patch_raw(
         &self,
         url: impl AsRef<str>,
-        body: impl AsRef<str>,
+        body: impl Into<bytes::Bytes>,
         headers: Vec<(&str, &str)>,
     ) -> (Value, StatusCode) {
-        let mut req =
-            test::TestRequest::patch().uri(url.as_ref()).set_payload(body.as_ref().to_string());
+        let mut req = test::TestRequest::patch().uri(url.as_ref()).set_payload(body);
         for header in headers {
             req = req.insert_header(header);
         }
@@ -122,8 +139,15 @@ impl Service {
         self.request(req).await
     }
 
-    pub async fn delete(&self, url: impl AsRef<str>) -> (Value, StatusCode) {
-        let req = test::TestRequest::delete().uri(url.as_ref());
+    pub async fn delete(
+        &self,
+        url: impl AsRef<str>,
+        headers: Vec<(&str, &str)>,
+    ) -> (Value, StatusCode) {
+        let mut req = test::TestRequest::delete().uri(url.as_ref());
+        for header in headers {
+            req = req.insert_header(header);
+        }
         self.request(req).await
     }
 
@@ -154,7 +178,13 @@ impl Service {
             .options
             .experimental_personalization_api_key
             .clone()
-            .map(PersonalizationService::cohere)
+            .map(|api_key| {
+                PersonalizationService::cohere(
+                    api_key,
+                    // NO DANGER: test
+                    IpPolicy::danger_always_allow(),
+                )
+            })
             .unwrap_or_else(PersonalizationService::disabled);
 
         actix_web::test::init_service(create_app(

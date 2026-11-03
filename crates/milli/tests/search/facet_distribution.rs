@@ -1,12 +1,16 @@
 use big_s::S;
 use bumpalo::Bump;
 use heed::EnvOpenOptions;
+use http_client::policy::IpPolicy;
 use milli::documents::mmap_from_objects;
 use milli::progress::Progress;
 use milli::update::new::indexer;
 use milli::update::{IndexerConfig, MissingDocumentPolicy, Settings};
 use milli::vector::RuntimeEmbedders;
-use milli::{FacetDistribution, FilterableAttributesRule, Index, Object, OrderBy};
+use milli::{
+    CreateOrOpen, FacetDistribution, FilterableAttributesRule, Index, MustStopProcessing, Object,
+    OrderBy,
+};
 use serde_json::{from_value, json};
 
 #[test]
@@ -15,7 +19,7 @@ fn test_facet_distribution_with_no_facet_values() {
     let options = EnvOpenOptions::new();
     let mut options = options.read_txn_without_tls();
     options.map_size(10 * 1024 * 1024); // 10 MB
-    let index = Index::new(options, &path, true).unwrap();
+    let index = Index::new(options, &path, CreateOrOpen::create_without_shards()).unwrap();
 
     let mut wtxn = index.write_txn().unwrap();
     let config = IndexerConfig::default();
@@ -25,7 +29,15 @@ fn test_facet_distribution_with_no_facet_values() {
         FilterableAttributesRule::Field(S("genres")),
         FilterableAttributesRule::Field(S("tags")),
     ]);
-    builder.execute(&|| false, &Progress::default(), Default::default()).unwrap();
+    builder
+        .execute(
+            &MustStopProcessing::default(),
+            &Progress::quiet(),
+            // NO DANGER: test
+            &IpPolicy::danger_always_allow(),
+            Default::default(),
+        )
+        .unwrap();
     wtxn.commit().unwrap();
 
     // index documents
@@ -57,8 +69,8 @@ fn test_facet_distribution_with_no_facet_values() {
             &rtxn,
             None,
             &mut new_fields_ids_map,
-            &|| false,
-            Progress::default(),
+            &MustStopProcessing::default(),
+            Progress::quiet(),
             None,
         )
         .unwrap();
@@ -73,22 +85,26 @@ fn test_facet_distribution_with_no_facet_values() {
         primary_key,
         &document_changes,
         embedders,
-        &|| false,
-        &Progress::default(),
+        &MustStopProcessing::default(),
+        &Progress::quiet(),
+        // NO DANGER: test
+        &IpPolicy::danger_always_allow(),
         &Default::default(),
     )
     .unwrap();
 
     wtxn.commit().unwrap();
 
+    let progress = Progress::quiet();
     let rtxn = index.read_txn().unwrap();
-    let mut distrib = FacetDistribution::new(&rtxn, &index);
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
+    let mut distrib = FacetDistribution::new(&rtxn, &index, &fields_ids_map);
     distrib.facets(vec![("genres", OrderBy::default())]);
-    let result = distrib.execute().unwrap();
+    let result = distrib.execute(&progress).unwrap();
     assert_eq!(result["genres"].len(), 0);
 
-    let mut distrib = FacetDistribution::new(&rtxn, &index);
+    let mut distrib = FacetDistribution::new(&rtxn, &index, &fields_ids_map);
     distrib.facets(vec![("tags", OrderBy::default())]);
-    let result = distrib.execute().unwrap();
+    let result = distrib.execute(&progress).unwrap();
     assert_eq!(result["tags"].len(), 2);
 }

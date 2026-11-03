@@ -14,16 +14,20 @@ members = [
     "crates/filter-parser",
     "crates/flatten-serde-json",
     "crates/json-depth-checker",
-    "crates/benchmarks",
     "crates/fuzzers",
     "crates/tracing-trace",
     "crates/xtask",
     "crates/build-info",
     "crates/openapi-generator",
+    "crates/http-client",
+    "crates/routes-macros",
+    "crates/routes",
+    "external-crates/async-openai",
+    "external-crates/async-openai-macros",
 ]
 
 [workspace.package]
-version = "1.33.1"
+version = "1.56.1"
 authors = [
     "Quentin de Quelen <quentin@dequelen.me>",
     "Clément Renault <clement@meilisearch.com>",
@@ -34,8 +38,15 @@ readme = "README.md"
 edition = "2021"
 license = "MIT"
 
+[workspace.dependencies]
+tikv-jemallocator = {version = "0.7.0", features = ["override_allocator_on_supported_platforms"]}
+
 [profile.release]
 codegen-units = 1
+
+[profile.release-with-debug]
+inherits = "release"
+debug = true
 
 # We now compile heed without the NDEBUG define for better performance.
 # However, we still enable debug assertions for a better detection of

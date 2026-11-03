@@ -5,7 +5,10 @@ use heed::{BytesDecode, RoTxn};
 use roaring::RoaringBitmap;
 
 pub use self::facet_distribution::{FacetDistribution, OrderBy, DEFAULT_VALUES_PER_FACET};
-pub use self::filter::{BadGeoError, Filter};
+pub use self::filter::{
+    serialize_index_filter_to_filter_string, value_bounds, BadGeoError, Filter, IndexFilter,
+    SHARD_FIELD,
+};
 pub use self::search::{FacetValueHit, SearchForFacetValues};
 use crate::heed_codec::facet::{FacetGroupKeyCodec, OrderedF64Codec};
 use crate::heed_codec::BytesRefCodec;
@@ -13,11 +16,12 @@ use crate::{Index, Result};
 
 mod facet_distribution;
 mod facet_distribution_iter;
-mod facet_range_search;
+pub(crate) mod facet_range_search;
+#[cfg(test)]
+mod facet_range_search_test;
 mod facet_sort_ascending;
 mod facet_sort_descending;
 mod filter;
-mod filter_vector;
 mod search;
 
 fn facet_extreme_value<'t>(
@@ -123,7 +127,7 @@ pub(crate) fn get_highest_level<'t, DC>(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt as _, SeedableRng};
     use roaring::RoaringBitmap;
 
     use crate::heed_codec::facet::OrderedF64Codec;
@@ -146,7 +150,7 @@ pub(crate) mod tests {
         let mut txn = index.env.write_txn().unwrap();
         let mut rng = rand::rngs::SmallRng::from_seed([0; 32]);
 
-        for key in std::iter::from_fn(|| Some(rng.gen_range(0..256))).take(128) {
+        for key in std::iter::from_fn(|| Some(rng.random_range(0..256))).take(128) {
             let mut bitmap = RoaringBitmap::new();
             bitmap.insert(key);
             bitmap.insert(key + 100);
@@ -174,7 +178,7 @@ pub(crate) mod tests {
 
         let mut rng = rand::rngs::SmallRng::from_seed([0; 32]);
         let keys =
-            std::iter::from_fn(|| Some(rng.gen_range(0..256))).take(128).collect::<Vec<u32>>();
+            std::iter::from_fn(|| Some(rng.random_range(0..256))).take(128).collect::<Vec<u32>>();
         for fid in 0..2 {
             for &key in &keys {
                 let mut bitmap = RoaringBitmap::new();
@@ -209,7 +213,7 @@ pub(crate) mod tests {
 
         let mut rng = rand::rngs::SmallRng::from_seed([0; 32]);
         let keys =
-            std::iter::from_fn(|| Some(rng.gen_range(0..256))).take(128).collect::<Vec<u32>>();
+            std::iter::from_fn(|| Some(rng.random_range(0..256))).take(128).collect::<Vec<u32>>();
         for fid in 0..2 {
             for &key in &keys {
                 let mut bitmap = RoaringBitmap::new();

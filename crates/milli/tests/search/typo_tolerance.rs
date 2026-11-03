@@ -2,15 +2,17 @@ use std::collections::BTreeSet;
 
 use bumpalo::Bump;
 use heed::EnvOpenOptions;
+use http_client::policy::IpPolicy;
 use milli::documents::mmap_from_objects;
 use milli::progress::Progress;
 use milli::update::new::indexer;
 use milli::update::{IndexerConfig, MissingDocumentPolicy, Settings};
 use milli::vector::RuntimeEmbedders;
-use milli::{Criterion, Index, Object, Search, TermsMatchingStrategy};
-use serde_json::from_value;
+use milli::{
+    CreateOrOpen, Criterion, Index, MustStopProcessing, Object, Search, TermsMatchingStrategy,
+};
+use serde_json::{from_value, json};
 use tempfile::tempdir;
-use ureq::json;
 use Criterion::*;
 
 #[test]
@@ -21,9 +23,17 @@ fn test_typo_tolerance_one_typo() {
     // basic typo search with default typo settings
     {
         let txn = index.read_txn().unwrap();
+        let fields_ids_map = index.fields_ids_map(&txn).unwrap();
 
-        let progress = Progress::default();
-        let mut search = Search::new(&txn, &index, &progress);
+        let progress = Progress::quiet();
+        let mut search = Search::new(
+            &txn,
+            &index,
+            &fields_ids_map,
+            "test",
+            time::OffsetDateTime::now_utc(),
+            &progress,
+        );
         search.query("zeal");
         search.limit(10);
 
@@ -32,8 +42,15 @@ fn test_typo_tolerance_one_typo() {
         let result = search.execute().unwrap();
         assert_eq!(result.documents_ids.len(), 1);
 
-        let progress = Progress::default();
-        let mut search = Search::new(&txn, &index, &progress);
+        let progress = Progress::quiet();
+        let mut search = Search::new(
+            &txn,
+            &index,
+            &fields_ids_map,
+            "test",
+            time::OffsetDateTime::now_utc(),
+            &progress,
+        );
         search.query("zean");
         search.limit(10);
 
@@ -44,15 +61,31 @@ fn test_typo_tolerance_one_typo() {
     }
 
     let mut txn = index.write_txn().unwrap();
+    let fields_ids_map = index.fields_ids_map(&txn).unwrap();
 
     let config = IndexerConfig::default();
     let mut builder = Settings::new(&mut txn, &index, &config);
     builder.set_min_word_len_one_typo(4);
-    builder.execute(&|| false, &Progress::default(), Default::default()).unwrap();
+    builder
+        .execute(
+            &MustStopProcessing::default(),
+            &Progress::quiet(),
+            // NO DANGER: test
+            &IpPolicy::danger_always_allow(),
+            Default::default(),
+        )
+        .unwrap();
 
     // typo is now supported for 4 letters words
-    let progress = Progress::default();
-    let mut search = Search::new(&txn, &index, &progress);
+    let progress = Progress::quiet();
+    let mut search = Search::new(
+        &txn,
+        &index,
+        &fields_ids_map,
+        "test",
+        time::OffsetDateTime::now_utc(),
+        &progress,
+    );
     search.query("zean");
     search.limit(10);
 
@@ -70,9 +103,17 @@ fn test_typo_tolerance_two_typo() {
     // basic typo search with default typo settings
     {
         let txn = index.read_txn().unwrap();
+        let fields_ids_map = index.fields_ids_map(&txn).unwrap();
 
-        let progress = Progress::default();
-        let mut search = Search::new(&txn, &index, &progress);
+        let progress = Progress::quiet();
+        let mut search = Search::new(
+            &txn,
+            &index,
+            &fields_ids_map,
+            "test",
+            time::OffsetDateTime::now_utc(),
+            &progress,
+        );
         search.query("zealand");
         search.limit(10);
 
@@ -81,8 +122,15 @@ fn test_typo_tolerance_two_typo() {
         let result = search.execute().unwrap();
         assert_eq!(result.documents_ids.len(), 1);
 
-        let progress = Progress::default();
-        let mut search = Search::new(&txn, &index, &progress);
+        let progress = Progress::quiet();
+        let mut search = Search::new(
+            &txn,
+            &index,
+            &fields_ids_map,
+            "test",
+            time::OffsetDateTime::now_utc(),
+            &progress,
+        );
         search.query("zealemd");
         search.limit(10);
 
@@ -93,15 +141,31 @@ fn test_typo_tolerance_two_typo() {
     }
 
     let mut txn = index.write_txn().unwrap();
+    let fields_ids_map = index.fields_ids_map(&txn).unwrap();
 
     let config = IndexerConfig::default();
     let mut builder = Settings::new(&mut txn, &index, &config);
     builder.set_min_word_len_two_typos(7);
-    builder.execute(&|| false, &Progress::default(), Default::default()).unwrap();
+    builder
+        .execute(
+            &MustStopProcessing::default(),
+            &Progress::quiet(),
+            // NO DANGER: test
+            &IpPolicy::danger_always_allow(),
+            Default::default(),
+        )
+        .unwrap();
 
     // typo is now supported for 4 letters words
-    let progress = Progress::default();
-    let mut search = Search::new(&txn, &index, &progress);
+    let progress = Progress::quiet();
+    let mut search = Search::new(
+        &txn,
+        &index,
+        &fields_ids_map,
+        "test",
+        time::OffsetDateTime::now_utc(),
+        &progress,
+    );
     search.query("zealemd");
     search.limit(10);
 
@@ -117,7 +181,7 @@ fn test_typo_disabled_on_word() {
     let options = EnvOpenOptions::new();
     let mut options = options.read_txn_without_tls();
     options.map_size(4096 * 100);
-    let index = Index::new(options, tmp.path(), true).unwrap();
+    let index = Index::new(options, tmp.path(), CreateOrOpen::create_without_shards()).unwrap();
 
     let doc1: Object = from_value(json!({ "id": 1usize, "data": "zealand" })).unwrap();
     let doc2: Object = from_value(json!({ "id": 2usize, "data": "zearand" })).unwrap();
@@ -142,8 +206,8 @@ fn test_typo_disabled_on_word() {
             &rtxn,
             None,
             &mut new_fields_ids_map,
-            &|| false,
-            Progress::default(),
+            &MustStopProcessing::default(),
+            Progress::quiet(),
             None,
         )
         .unwrap();
@@ -158,8 +222,10 @@ fn test_typo_disabled_on_word() {
         primary_key,
         &document_changes,
         embedders,
-        &|| false,
-        &Progress::default(),
+        &MustStopProcessing::default(),
+        &Progress::quiet(),
+        // NO DANGER: test
+        &IpPolicy::danger_always_allow(),
         &Default::default(),
     )
     .unwrap();
@@ -169,9 +235,17 @@ fn test_typo_disabled_on_word() {
     // basic typo search with default typo settings
     {
         let txn = index.read_txn().unwrap();
+        let fields_ids_map = index.fields_ids_map(&txn).unwrap();
 
-        let progress = Progress::default();
-        let mut search = Search::new(&txn, &index, &progress);
+        let progress = Progress::quiet();
+        let mut search = Search::new(
+            &txn,
+            &index,
+            &fields_ids_map,
+            "test",
+            time::OffsetDateTime::now_utc(),
+            &progress,
+        );
         search.query("zealand");
         search.limit(10);
 
@@ -182,6 +256,7 @@ fn test_typo_disabled_on_word() {
     }
 
     let mut txn = index.write_txn().unwrap();
+    let fields_ids_map = index.fields_ids_map(&txn).unwrap();
 
     let config = IndexerConfig::default();
     let mut builder = Settings::new(&mut txn, &index, &config);
@@ -189,10 +264,25 @@ fn test_typo_disabled_on_word() {
     // `zealand` doesn't allow typos anymore
     exact_words.insert("zealand".to_string());
     builder.set_exact_words(exact_words);
-    builder.execute(&|| false, &Progress::default(), Default::default()).unwrap();
+    builder
+        .execute(
+            &MustStopProcessing::default(),
+            &Progress::quiet(),
+            // NO DANGER: test
+            &IpPolicy::danger_always_allow(),
+            Default::default(),
+        )
+        .unwrap();
 
-    let progress = Progress::default();
-    let mut search = Search::new(&txn, &index, &progress);
+    let progress = Progress::quiet();
+    let mut search = Search::new(
+        &txn,
+        &index,
+        &fields_ids_map,
+        "test",
+        time::OffsetDateTime::now_utc(),
+        &progress,
+    );
     search.query("zealand");
     search.limit(10);
 
@@ -210,9 +300,17 @@ fn test_disable_typo_on_attribute() {
     // basic typo search with default typo settings
     {
         let txn = index.read_txn().unwrap();
+        let fields_ids_map = index.fields_ids_map(&txn).unwrap();
 
-        let progress = Progress::default();
-        let mut search = Search::new(&txn, &index, &progress);
+        let progress = Progress::quiet();
+        let mut search = Search::new(
+            &txn,
+            &index,
+            &fields_ids_map,
+            "test",
+            time::OffsetDateTime::now_utc(),
+            &progress,
+        );
         // typo in `antebel(l)um`
         search.query("antebelum");
         search.limit(10);
@@ -224,15 +322,31 @@ fn test_disable_typo_on_attribute() {
     }
 
     let mut txn = index.write_txn().unwrap();
+    let fields_ids_map = index.fields_ids_map(&txn).unwrap();
 
     let config = IndexerConfig::default();
     let mut builder = Settings::new(&mut txn, &index, &config);
     // disable typos on `description`
     builder.set_exact_attributes(vec!["description".to_string()].into_iter().collect());
-    builder.execute(&|| false, &Progress::default(), Default::default()).unwrap();
+    builder
+        .execute(
+            &MustStopProcessing::default(),
+            &Progress::quiet(),
+            // NO DANGER: test
+            &IpPolicy::danger_always_allow(),
+            Default::default(),
+        )
+        .unwrap();
 
-    let progress = Progress::default();
-    let mut search = Search::new(&txn, &index, &progress);
+    let progress = Progress::quiet();
+    let mut search = Search::new(
+        &txn,
+        &index,
+        &fields_ids_map,
+        "test",
+        time::OffsetDateTime::now_utc(),
+        &progress,
+    );
     search.query("antebelum");
     search.limit(10);
 

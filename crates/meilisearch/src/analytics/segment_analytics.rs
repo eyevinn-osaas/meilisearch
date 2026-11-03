@@ -2,7 +2,7 @@ use std::any::TypeId;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use actix_web::http::header::USER_AGENT;
@@ -10,9 +10,9 @@ use actix_web::HttpRequest;
 use byte_unit::Byte;
 use index_scheduler::IndexScheduler;
 use meilisearch_auth::{AuthController, AuthFilter};
+use meilisearch_types::deserr::query_params::Param;
 use meilisearch_types::features::RuntimeTogglableFeatures;
 use meilisearch_types::InstanceUid;
-use once_cell::sync::Lazy;
 use segment::message::{Identify, Track, User};
 use segment::{AutoBatcher, Batcher, HttpClient};
 use serde::Serialize;
@@ -27,6 +27,7 @@ use super::{config_user_id_path, Aggregate, MEILISEARCH_CONFIG_PATH};
 use crate::option::{
     default_http_addr, IndexerOpts, LogMode, MaxMemory, MaxThreads, ScheduleSnapshot,
 };
+use crate::routes::indexes::GetIndexStatsParams;
 use crate::routes::{create_all_stats, Stats};
 use crate::Opt;
 
@@ -94,12 +95,16 @@ fn downcast_aggregate<ConcreteType: Aggregate>(
 
 impl Message {
     pub fn new<T: Aggregate>(event: T, request: &HttpRequest) -> Self {
+        Self::with_user_agents(event, extract_user_agents(request))
+    }
+
+    pub fn with_user_agents<T: Aggregate>(event: T, user_agents: HashSet<String>) -> Self {
         Self {
             type_id: TypeId::of::<T>(),
             event: Event {
                 original: Box::new(event),
                 timestamp: OffsetDateTime::now_utc(),
-                user_agents: extract_user_agents(request),
+                user_agents,
                 total: 1,
             },
             aggregator_function: downcast_aggregate::<T>,
@@ -125,7 +130,10 @@ impl SegmentAnalytics {
         let instance_uid = instance_uid.unwrap_or_else(Uuid::new_v4);
         write_user_id(&opt.db_path, &instance_uid);
 
-        let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).build();
+        let client = http_client::reqwest::Client::builder()
+            .prepare(|inner| inner.connect_timeout(Duration::from_secs(10)))
+            // NO DANGER: we send requests to an owned and fixed domain
+            .danger_build_no_ip_policy();
 
         // if reqwest throws an error we won't be able to send analytics
         if client.is_err() {
@@ -190,9 +198,10 @@ struct Infos {
     experimental_drop_search_after: usize,
     experimental_nb_searches_per_core: usize,
     experimental_logs_mode: LogMode,
-    experimental_dumpless_upgrade: bool,
-    experimental_replication_parameters: bool,
+    upgrade_db: bool,
     experimental_enable_logs_route: bool,
+    experimental_enable_tasks_streaming_route: bool,
+    experimental_dynamic_search_rules: bool,
     experimental_reduce_indexing_memory_usage: bool,
     experimental_max_number_of_batched_tasks: usize,
     experimental_limit_batched_tasks_total_size: Option<u64>,
@@ -200,15 +209,18 @@ struct Infos {
     experimental_multimodal: bool,
     experimental_chat_completions: bool,
     experimental_get_task_documents_route: bool,
+    experimental_task_queue_compaction_route: bool,
     experimental_composite_embedders: bool,
     experimental_embedding_cache_entries: usize,
-    experimental_no_snapshot_compaction: bool,
-    experimental_no_edition_2024_for_dumps: bool,
     experimental_no_edition_2024_for_settings: bool,
-    experimental_no_edition_2024_for_prefix_post_processing: bool,
-    experimental_no_edition_2024_for_facet_post_processing: bool,
-    experimental_vector_store_setting: bool,
+    experimental_foreign_keys: bool,
+    experimental_queue_documents_fetch: bool,
+    experimental_legacy_search: bool,
     experimental_personalization: bool,
+    experimental_allowed_ip_networks: bool,
+    experimental_render_route: bool,
+    experimental_tasks_streaming_route: bool,
+    experimental_mcp_route: bool,
     gpu_enabled: bool,
     db_path: bool,
     import_dump: bool,
@@ -247,18 +259,19 @@ impl Infos {
             db_path,
             experimental_contains_filter,
             experimental_enable_metrics,
+            experimental_legacy_search_default,
             experimental_search_queue_size,
             experimental_drop_search_after,
             experimental_nb_searches_per_core,
             experimental_logs_mode,
-            experimental_dumpless_upgrade,
-            experimental_replication_parameters,
+            upgrade_db,
             experimental_enable_logs_route,
+            experimental_enable_tasks_streaming_route,
             experimental_reduce_indexing_memory_usage,
             experimental_max_number_of_batched_tasks,
             experimental_limit_batched_tasks_total_size,
             experimental_embedding_cache_entries,
-            experimental_no_snapshot_compaction,
+            experimental_allowed_ip_networks,
             http_addr,
             master_key: _,
             env,
@@ -301,9 +314,6 @@ impl Infos {
             max_indexing_threads,
             skip_index_budget: _,
             experimental_no_edition_2024_for_settings,
-            experimental_no_edition_2024_for_dumps,
-            experimental_no_edition_2024_for_prefix_post_processing,
-            experimental_no_edition_2024_for_facet_post_processing,
         } = indexer_options;
 
         let RuntimeTogglableFeatures {
@@ -311,12 +321,19 @@ impl Infos {
             logs_route,
             edit_documents_by_function,
             contains_filter,
+            dynamic_search_rules,
             network,
             get_task_documents_route,
+            task_queue_compaction_route,
             composite_embedders,
             chat_completions,
             multimodal,
-            vector_store_setting,
+            foreign_keys,
+            disable_documents_fetch_queue,
+            legacy_search,
+            render_route,
+            tasks_streaming_route,
+            mcp_route,
         } = features;
 
         // We're going to override every sensible information.
@@ -330,19 +347,25 @@ impl Infos {
             experimental_drop_search_after: experimental_drop_search_after.into(),
             experimental_nb_searches_per_core: experimental_nb_searches_per_core.into(),
             experimental_logs_mode,
-            experimental_dumpless_upgrade,
-            experimental_replication_parameters,
+            upgrade_db,
             experimental_enable_logs_route: experimental_enable_logs_route | logs_route,
+            experimental_enable_tasks_streaming_route,
+            experimental_dynamic_search_rules: dynamic_search_rules,
             experimental_reduce_indexing_memory_usage,
             experimental_network: network,
             experimental_chat_completions: chat_completions,
             experimental_multimodal: multimodal,
             experimental_get_task_documents_route: get_task_documents_route,
+            experimental_task_queue_compaction_route: task_queue_compaction_route,
             experimental_composite_embedders: composite_embedders,
             experimental_embedding_cache_entries,
-            experimental_no_snapshot_compaction,
-            experimental_no_edition_2024_for_dumps,
-            experimental_vector_store_setting: vector_store_setting,
+            experimental_allowed_ip_networks: !experimental_allowed_ip_networks.is_empty(),
+            experimental_foreign_keys: foreign_keys,
+            experimental_queue_documents_fetch: !disable_documents_fetch_queue,
+            experimental_legacy_search: legacy_search.unwrap_or(experimental_legacy_search_default),
+            experimental_render_route: render_route,
+            experimental_tasks_streaming_route: tasks_streaming_route,
+            experimental_mcp_route: mcp_route,
             gpu_enabled: meilisearch_types::milli::vector::is_cuda_enabled(),
             db_path: db_path != Path::new("./data.ms"),
             import_dump: import_dump.is_some(),
@@ -374,8 +397,6 @@ impl Infos {
             ssl_resumption,
             ssl_tickets,
             experimental_no_edition_2024_for_settings,
-            experimental_no_edition_2024_for_prefix_post_processing,
-            experimental_no_edition_2024_for_facet_post_processing,
             experimental_personalization: experimental_personalization_api_key.is_some(),
         }
     }
@@ -391,8 +412,8 @@ pub struct Segment {
 
 impl Segment {
     fn compute_traits(opt: &Opt, stats: Stats, features: RuntimeTogglableFeatures) -> Value {
-        static FIRST_START_TIMESTAMP: Lazy<Instant> = Lazy::new(Instant::now);
-        static SYSTEM: Lazy<Value> = Lazy::new(|| {
+        static FIRST_START_TIMESTAMP: LazyLock<Instant> = LazyLock::new(Instant::now);
+        static SYSTEM: LazyLock<Value> = LazyLock::new(|| {
             let disks = Disks::new_with_refreshed_list();
             let mut sys = System::new_all();
             sys.refresh_all();
@@ -482,6 +503,7 @@ impl Segment {
             index_scheduler.clone().into(),
             auth_controller.into(),
             &AuthFilter::default(),
+            GetIndexStatsParams { show_internal_database_sizes: Param(false), size_format: None },
         ) {
             // Replace the version number with the prototype name if any.
             let version = build_info::DescribeResult::from_build()

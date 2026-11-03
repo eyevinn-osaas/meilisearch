@@ -1,7 +1,7 @@
 //! Utility functions on the DBs. Mainly getter and setters.
 
 use std::collections::{BTreeSet, HashSet};
-use std::ops::Bound;
+use std::ops::{Bound, RangeInclusive};
 use std::sync::Arc;
 
 use convert_case::{Case, Casing as _};
@@ -209,6 +209,30 @@ impl ProcessingBatch {
     }
 }
 
+/// Given a **sorted** iterator of `u32`, return an iterator of the ranges of consecutive values it contains.
+pub fn consecutive_ranges<'a>(
+    it: impl IntoIterator<Item = u32> + 'a,
+) -> impl Iterator<Item = RangeInclusive<u32>> + 'a {
+    let mut it = it.into_iter();
+    let mut current_range = it.next().map(|s| (s, s));
+    std::iter::from_fn(move || {
+        for current in it.by_ref() {
+            match current_range {
+                Some((start, end)) => {
+                    if current == end + 1 {
+                        current_range = Some((start, end + 1));
+                    } else {
+                        current_range = Some((current, current));
+                        return Some(start..=end);
+                    }
+                }
+                None => return None,
+            }
+        }
+        current_range.take().map(|(s, e)| s..=e)
+    })
+}
+
 pub(crate) fn insert_task_datetime(
     wtxn: &mut RwTxn,
     database: Database<BEI128, CboRoaringBitmapCodec>,
@@ -218,7 +242,7 @@ pub(crate) fn insert_task_datetime(
     let timestamp = time.unix_timestamp_nanos();
     let mut task_ids = database.get(wtxn, &timestamp)?.unwrap_or_default();
     task_ids.insert(task_id);
-    database.put(wtxn, &timestamp, &RoaringBitmap::from_iter(task_ids))?;
+    database.put(wtxn, &timestamp, &task_ids)?;
     Ok(())
 }
 
@@ -234,7 +258,7 @@ pub(crate) fn remove_task_datetime(
         if existing.is_empty() {
             database.delete(wtxn, &timestamp)?;
         } else {
-            database.put(wtxn, &timestamp, &RoaringBitmap::from_iter(existing))?;
+            database.put(wtxn, &timestamp, &existing)?;
         }
     }
 
@@ -337,6 +361,8 @@ pub fn swap_index_uid_in_task(task: &mut Task, swap: (&str, &str)) {
         | K::Export { .. }
         | K::UpgradeDatabase { .. }
         | K::NetworkTopologyChange(_)
+        | K::DsrUpdate { .. }
+        | K::DsrClear
         | K::SnapshotCreation => (),
     };
     if let Some(Details::IndexSwap { swaps }) = &mut task.details {
@@ -681,6 +707,9 @@ impl crate::IndexScheduler {
                     Details::NetworkTopologyChange { moved_documents: _, message: _ } => {
                         assert_eq!(kind.as_kind(), Kind::NetworkTopologyChange);
                     }
+                    Details::DsrUpdate { .. } => {
+                        assert_eq!(kind.as_kind(), Kind::DsrUpdate);
+                    }
                 }
             }
 
@@ -744,5 +773,19 @@ pub fn dichotomic_search(start_point: usize, mut is_good: impl FnMut(usize) -> b
         if smallest_bad.is_some() && biggest_good.is_some() && biggest_good >= Some(current) {
             return current;
         }
+    }
+}
+
+pub struct ReqwestRequestWrapper(pub http_client::reqwest::RequestBuilder);
+impl meilisearch_types::tasks::network::headers::SetHeader for ReqwestRequestWrapper {
+    fn set_header(self, name: &str, value: &str) -> Self {
+        Self(self.0.prepare(|request| request.header(name, value)))
+    }
+}
+
+pub struct UreqRequestWrapper<P>(pub http_client::ureq::RequestBuilder<P>);
+impl<P> meilisearch_types::tasks::network::headers::SetHeader for UreqRequestWrapper<P> {
+    fn set_header(self, name: &str, value: &str) -> Self {
+        Self(self.0.header(name, value))
     }
 }

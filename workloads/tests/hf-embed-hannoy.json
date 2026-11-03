@@ -42,17 +42,9 @@
       "method": "PATCH",
       "body": {
         "inline": {
-          "filterableAttributes": [
-            "genres",
-            "release_date"
-          ],
-          "searchableAttributes": [
-            "title",
-            "overview"
-          ],
-          "sortableAttributes": [
-            "release_date"
-          ],
+          "filterableAttributes": ["genres", "release_date"],
+          "searchableAttributes": ["title", "overview"],
+          "sortableAttributes": ["release_date"],
           "vectorStore": "experimental"
         }
       },
@@ -109,9 +101,7 @@
       "method": "POST",
       "body": {
         "inline": {
-          "attributesToRetrieve": [
-            "id"
-          ],
+          "attributesToRetrieve": ["id"],
           "hybrid": {
             "embedder": "default",
             "semanticRatio": 1.0
@@ -158,30 +148,17 @@
         "source": "build",
         "edition": "community",
         "extraCliArgs": [
-          "--experimental-dumpless-upgrade",
+          "--upgrade-db",
           "--experimental-max-number-of-batched-tasks=0"
         ]
       }
-    },
-    {
-      "route": "experimental-features",
-      "method": "PATCH",
-      "body": {
-        "inline": {
-          "vectorStoreSetting": true
-        }
-      },
-      "expectedStatus": 200,
-      "synchronous": "WaitForResponse"
     },
     {
       "route": "indexes/movies/search",
       "method": "POST",
       "body": {
         "inline": {
-          "attributesToRetrieve": [
-            "id"
-          ],
+          "attributesToRetrieve": ["id"],
           "hybrid": {
             "embedder": "default",
             "semanticRatio": 1.0
@@ -243,20 +220,10 @@
       "synchronous": "WaitForResponse"
     },
     {
-      "route": "indexes/movies/settings/vector-store",
-      "method": "GET",
-      "body": null,
-      "expectedStatus": 200,
-      "expectedResponse": "experimental",
-      "synchronous": "WaitForResponse"
-    },
-    {
       "binary": {
         "source": "build",
         "edition": "community",
-        "extraCliArgs": [
-          "--experimental-dumpless-upgrade"
-        ]
+        "extraCliArgs": ["--upgrade-db"]
       }
     },
     {
@@ -270,21 +237,11 @@
       "synchronous": "WaitForTask"
     },
     {
-      "route": "indexes/movies/settings/vector-store",
-      "method": "GET",
-      "body": null,
-      "expectedStatus": 200,
-      "expectedResponse": "experimental",
-      "synchronous": "WaitForResponse"
-    },
-    {
       "route": "indexes/movies/search",
       "method": "POST",
       "body": {
         "inline": {
-          "attributesToRetrieve": [
-            "id"
-          ],
+          "attributesToRetrieve": ["id"],
           "hybrid": {
             "embedder": "default",
             "semanticRatio": 1.0
@@ -413,18 +370,9 @@
             "batchUid": 0,
             "canceledBy": null,
             "details": {
-              "filterableAttributes": [
-                "genres",
-                "release_date"
-              ],
-              "searchableAttributes": [
-                "title",
-                "overview"
-              ],
-              "sortableAttributes": [
-                "release_date"
-              ],
-              "vectorStore": "experimental"
+              "filterableAttributes": ["genres", "release_date"],
+              "searchableAttributes": ["title", "overview"],
+              "sortableAttributes": ["release_date"]
             },
             "duration": "[duration]",
             "enqueuedAt": "[timestamp]",

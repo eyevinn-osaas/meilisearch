@@ -4,7 +4,7 @@
 #[cfg(not(windows))]
 #[cfg(test)]
 #[global_allocator]
-pub static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[macro_use]
 pub mod documents;
@@ -14,11 +14,13 @@ mod attribute_patterns;
 mod criterion;
 pub mod database_stats;
 pub mod disabled_typos_terms;
+pub mod dynamic_search_rules;
 mod error;
 mod external_documents_ids;
 pub mod facet;
 mod fields_ids_map;
 mod filterable_attributes_rules;
+mod foreign_key;
 pub mod heed_codec;
 pub mod index;
 mod localized_attributes_rules;
@@ -27,7 +29,8 @@ pub mod order_by_map;
 pub mod prompt;
 pub mod proximity;
 pub mod score_details;
-mod search;
+pub mod search;
+pub mod sharding;
 mod thread_pool_no_abort;
 pub mod update;
 pub mod vector;
@@ -38,6 +41,7 @@ pub mod snapshot_tests;
 pub mod constants;
 mod fieldids_weights_map;
 pub mod progress;
+mod value_paths_visitor;
 
 use std::collections::{BTreeMap, HashMap};
 use std::convert::{TryFrom, TryInto};
@@ -46,49 +50,59 @@ use std::hash::BuildHasherDefault;
 
 use charabia::normalizer::{CharNormalizer, CompatibilityDecompositionNormalizer};
 pub use documents::GeoSortStrategy;
-pub use filter_parser::{Condition, FilterCondition, Span, Token};
+pub use filter_parser::{
+    Condition, FilterCondition, FilterConstraintFuel, IndexFilterCondition, Span, Token, TokenLike,
+};
 use fxhash::{FxHasher32, FxHasher64};
 pub use grenad::CompressionType;
 pub use must_stop_processing::MustStopProcessing;
+use permissive_json_pointer::contained_in;
 pub use search::new::{
     execute_search, filtered_universe, DefaultSearchLogger, SearchContext, SearchLogger,
     VisualSearchLogger,
 };
+use serde::de::DeserializeSeed as _;
 use serde_json::Value;
-pub use thread_pool_no_abort::{PanicCatched, ThreadPoolNoAbort, ThreadPoolNoAbortBuilder};
+pub use thread_pool_no_abort::{CaughtPanic, ThreadPoolNoAbort, ThreadPoolNoAbortBuilder};
+use value_paths_visitor::ValuePathsVisitor;
 pub use {arroy, cellulite, charabia as tokenizer, hannoy, heed, rhai};
 
 pub use self::asc_desc::{AscDesc, AscDescError, Member, SortError};
 pub use self::attribute_patterns::{AttributePatterns, PatternMatch};
-pub use self::criterion::{default_criteria, Criterion, CriterionError};
+pub use self::criterion::{default_criteria, AttributeState, Criterion, CriterionError};
 pub use self::error::{
-    Error, FieldIdMapMissingEntry, InternalError, SerializationError, UserError,
+    Error, FaultSource, FieldIdMapMissingEntry, InternalError, SerializationError, UserError,
 };
 pub use self::external_documents_ids::ExternalDocumentsIds;
 pub use self::fieldids_weights_map::FieldidsWeightsMap;
+pub use self::fields_ids_map::metadata::Metadata;
 pub use self::fields_ids_map::{
     FieldIdMapWithMetadata, FieldSortOrder, FieldsIdsMap, GlobalFieldsIdsMap, MetadataBuilder,
 };
 pub use self::filterable_attributes_rules::{
-    FilterFeatures, FilterableAttributesFeatures, FilterableAttributesPatterns,
-    FilterableAttributesRule,
+    filtered_matching_patterns, FilterFeatures, FilterableAttributesFeatures,
+    FilterableAttributesPatterns, FilterableAttributesRule,
 };
+pub use self::foreign_key::ForeignKey;
 pub use self::heed_codec::{
     BEU16StrCodec, BEU32StrCodec, BoRoaringBitmapCodec, BoRoaringBitmapLenCodec,
     CboRoaringBitmapCodec, CboRoaringBitmapLenCodec, FieldIdWordCountCodec, ObkvCodec,
     RoaringBitmapCodec, RoaringBitmapLenCodec, StrBEU32Codec, U8StrStrCodec,
     UncheckedU8StrStrCodec,
 };
-pub use self::index::Index;
+pub use self::index::{CreateOrOpen, Index};
 pub use self::localized_attributes_rules::LocalizedAttributesRule;
-pub use self::search::facet::{FacetValueHit, SearchForFacetValues};
+pub use self::search::facet::{FacetValueHit, SearchForFacetValues, SHARD_FIELD};
 pub use self::search::similar::Similar;
-pub use self::search::steps::{FederatingResultsStep, SearchStep, TotalProcessingTimeStep};
 pub use self::search::{
-    FacetDistribution, Filter, FormatOptions, MatchBounds, MatcherBuilder, MatchingWords, OrderBy,
-    Search, SearchResult, SemanticSearch, TermsMatchingStrategy, DEFAULT_VALUES_PER_FACET,
+    merge_positioned_hits_into_page, serialize_index_filter_to_filter_string, FacetDistribution,
+    Filter, FormatOptions, IndexFilter, MatchBounds, MatcherBuilder, MatchingWords, OrderBy, Pin,
+    PinDoc, Precedence, Search, SearchResult, SemanticSearch, TermsMatchingStrategy,
+    DEFAULT_VALUES_PER_FACET,
 };
-pub use self::update::ChannelCongestion;
+pub use self::update::{
+    ChannelCongestion, FragmentDiff, InnerIndexSettings, InnerIndexSettingsDiff, SettingsDelta,
+};
 
 pub type Result<T, E = error::Error> = std::result::Result<T, E>;
 
@@ -132,6 +146,9 @@ pub const MAX_FACET_VALUE_LENGTH: usize = MAX_LMDB_KEY_LENGTH - 32;
 pub const MAX_WORD_LENGTH: usize = MAX_LMDB_KEY_LENGTH / 2;
 
 pub const MAX_POSITION_PER_ATTRIBUTE: u32 = u16::MAX as u32 + 1;
+
+/// The maximum amount of words counted inside of a field.
+pub const MAX_COUNTED_WORDS: usize = 30;
 
 #[derive(Clone)]
 pub struct Deadline {
@@ -207,6 +224,10 @@ impl Deadline {
         };
         std::time::Instant::now() > deadline
     }
+
+    pub fn to_instant(&self) -> Option<std::time::Instant> {
+        self.deadline
+    }
 }
 
 // Convert an absolute word position into a relative position.
@@ -238,6 +259,7 @@ pub fn bucketed_position(relative: u16) -> u16 {
     }
 }
 
+// TODO: deprecate this function in favor of `some_documents` in routes/indexes/documents.rs
 /// Transform a raw obkv store into a JSON Object.
 pub fn obkv_to_json(
     displayed_fields: &[FieldId],
@@ -257,6 +279,34 @@ pub fn obkv_to_json(
             Ok((name.to_owned(), value))
         })
         .collect()
+}
+
+pub fn make_document<S, I>(
+    obkv: &obkv::KvReaderU16,
+    field_ids_map: &FieldsIdsMap,
+    selectors: impl IntoIterator<IntoIter = I>,
+) -> Result<serde_json::Map<String, Value>>
+where
+    S: AsRef<str>,
+    I: Clone + Iterator<Item = S>,
+{
+    let selectors = selectors.into_iter();
+    let mut document = serde_json::Map::new();
+
+    for (key, value_bytes) in obkv {
+        let key = field_ids_map.name(key).expect("Missing field name");
+        if !selectors.clone().any(|selector| contained_in(selector.as_ref(), key)) {
+            // If the key is not part of the selection, skip this value
+            continue;
+        }
+
+        let visitor = ValuePathsVisitor::new_from_path(selectors.clone(), key);
+        let mut deserializer = serde_json::de::Deserializer::from_slice(value_bytes);
+        let value = visitor.deserialize(&mut deserializer).map_err(InternalError::SerdeJson)?;
+        document.insert(key.to_string(), value);
+    }
+
+    Ok(document)
 }
 
 /// Transform every field of a raw obkv store into a JSON Object.
@@ -391,6 +441,27 @@ pub fn is_faceted_by(field: &str, facet: &str) -> bool {
 
 pub fn normalize_facet(original: &str) -> String {
     CompatibilityDecompositionNormalizer.normalize_str(original.trim()).to_lowercase()
+}
+
+/// Retrieve the content of an env variable or use a default value if not present.
+///
+/// # Panics
+///
+/// - If the value cannot be parsed as the type.
+/// - If the value is not a valid Unicode string.
+pub fn fetch_from_env_or<T: std::str::FromStr>(key: &str, default: T) -> T {
+    match std::env::var(key) {
+        Ok(value) => value.parse().unwrap_or_else(|_| {
+            panic!(
+                "`{key}` environment variable is not parseable as {}: {value}",
+                std::any::type_name::<T>()
+            )
+        }),
+        Err(std::env::VarError::NotPresent) => default,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            panic!("`{key}` environment variable is not a valid Unicode string")
+        }
+    }
 }
 
 #[cfg(test)]

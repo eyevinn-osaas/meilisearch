@@ -2,6 +2,7 @@
 // should be tested in its own module to isolate tests and keep the tests readable.
 
 mod distinct;
+pub mod document_join;
 mod errors;
 mod facet_search;
 mod filters;
@@ -14,6 +15,7 @@ mod matching_strategy;
 mod metadata;
 mod multi;
 mod pagination;
+mod performance_details;
 mod restrict_searchable;
 mod search_queue;
 
@@ -176,6 +178,113 @@ async fn search_with_stop_word() {
                   "title": "Gläss",
                   "_formatted": {
                     "title": "Gläss"
+                  }
+                }
+              ]
+              "###);
+          })
+          .await;
+}
+
+#[actix_rt::test]
+async fn stop_words_not_highlighted() {
+    // related to https://github.com/meilisearch/meilisearch/issues/6594
+    let server = Server::new_shared();
+    let index = server.unique_index();
+
+    let (_, code) = index.update_settings(json!({"stopWords": ["the", "The", "to"]})).await;
+    snapshot!(code, @"202 Accepted");
+
+    let documents = json!([
+        {
+            "id": 1,
+            "title": "to The City",
+        },
+        {
+            "id": 2,
+            "title": "This is Their The City",
+        },
+        {
+            "id": 3,
+            "title": "to the New City",
+        },
+        {
+            "id": 4,
+            "title": "to THE City",
+        }
+    ]);
+    let (task, _code) = index.add_documents(documents, None).await;
+    server.wait_task(task.uid()).await.succeeded();
+
+    // prefix search
+    index
+        .search(json!({"q": "to the", "attributesToHighlight": ["title"], "attributesToRetrieve": ["title"] }), |response, code| {
+            assert_eq!(code, 200, "{response}");
+            snapshot!(json_string!(response["hits"]), @r###"
+            [
+              {
+                "title": "to THE City",
+                "_formatted": {
+                  "title": "to <em>THE</em> City"
+                }
+              },
+              {
+                "title": "This is Their The City",
+                "_formatted": {
+                  "title": "This is <em>The</em>ir The City"
+                }
+              }
+            ]
+            "###);
+        })
+        .await;
+
+    // exact matches "THE". "THE" is not a stop word
+    index
+        // search is case-insensitive, "tHE" or "THE" returns same hits
+        .search(json!({"q": "to tHE ", "attributesToHighlight": ["title"], "attributesToRetrieve": ["title"] }), |response, code| {
+            assert_eq!(code, 200, "{response}");
+            snapshot!(json_string!(response["hits"]), @r###"
+            [
+              {
+                "title": "to THE City",
+                "_formatted": {
+                  "title": "to <em>THE</em> City"
+                }
+              }
+            ]
+            "###);
+        })
+        .await;
+
+    // non-prefix search
+    index
+          .search(json!({"q": "to the ", "attributesToHighlight": ["title"], "attributesToRetrieve": ["title"] }), |response, code| {
+              assert_eq!(code, 200, "{response}");
+              snapshot!(json_string!(response["hits"]), @r###"
+              [
+                {
+                  "title": "to The City",
+                  "_formatted": {
+                    "title": "to The City"
+                  }
+                },
+                {
+                  "title": "This is Their The City",
+                  "_formatted": {
+                    "title": "This is Their The City"
+                  }
+                },
+                {
+                  "title": "to the New City",
+                  "_formatted": {
+                    "title": "to the New City"
+                  }
+                },
+                {
+                  "title": "to THE City",
+                  "_formatted": {
+                    "title": "to THE City"
                   }
                 }
               ]
@@ -807,14 +916,97 @@ async fn test_score_details() {
                         "order": 2,
                         "score": 0.75
                       },
-                      "attribute": {
+                      "attributeRank": {
                         "order": 3,
-                        "attributeRankingOrderScore": 1.0,
-                        "queryWordDistanceScore": 0.8095238095238095,
+                        "score": 1.0
+                      },
+                      "wordPosition": {
+                        "order": 4,
                         "score": 0.8095238095238095
                       },
                       "exactness": {
+                        "order": 5,
+                        "matchType": "noExactMatch",
+                        "matchingWords": 2,
+                        "maxMatchingWords": 2,
+                        "score": 0.3333333333333333
+                      }
+                    }
+                  }
+                ]
+                "###);
+            },
+        )
+        .await;
+}
+
+#[actix_rt::test]
+async fn test_score_details_with_attribute_rank_and_position() {
+    let server = Server::new_shared();
+    let index = server.unique_index();
+
+    index
+        .update_settings(json!({
+        "filterableAttributes": ["id", "title"],
+        "sortableAttributes": ["id", "title"],
+        "rankingRules": [
+            "words",
+            "typo",
+            "proximity",
+            "attributeRank",
+            "wordPosition",
+            "exactness",
+    ] }))
+        .await;
+
+    let documents = DOCUMENTS.clone();
+    let (response, _code) = index.add_documents(documents, None).await;
+    server.wait_task(response.uid()).await.succeeded();
+
+    index
+        .search(
+            json!({
+                "q": "train dragon",
+                "showRankingScoreDetails": true,
+            }),
+            |response, code| {
+                snapshot!(code, @"200 OK");
+                snapshot!(json_string!(response["hits"]), @r###"
+                [
+                  {
+                    "title": "How to Train Your Dragon: The Hidden World",
+                    "id": "166428",
+                    "color": [
+                      "green",
+                      "red"
+                    ],
+                    "_rankingScoreDetails": {
+                      "words": {
+                        "order": 0,
+                        "matchingWords": 2,
+                        "maxMatchingWords": 2,
+                        "score": 1.0
+                      },
+                      "typo": {
+                        "order": 1,
+                        "typoCount": 0,
+                        "maxTypoCount": 2,
+                        "score": 1.0
+                      },
+                      "proximity": {
+                        "order": 2,
+                        "score": 0.75
+                      },
+                      "attributeRank": {
+                        "order": 3,
+                        "score": 1.0
+                      },
+                      "wordPosition": {
                         "order": 4,
+                        "score": 0.8095238095238095
+                      },
+                      "exactness": {
+                        "order": 5,
                         "matchType": "noExactMatch",
                         "matchingWords": 2,
                         "maxMatchingWords": 2,
@@ -1743,7 +1935,7 @@ async fn test_nested_fields() {
             assert_eq!(code, 400, "{response}");
             snapshot!(json_string!(response), @r###"
             {
-              "message": "Index `[uuid]`: Attribute `nested` is not filterable. Available filterable attribute patterns are: `nested.machin`, `nested.object`, `title`.\n1:7 nested = array",
+              "message": "Index `[uuid]`: Attribute `nested` is not filterable. Available filterable attribute patterns are: `nested.machin`, `nested.object`, `title`.\n2-7 `\"nested\" = \"array\"`",
               "code": "invalid_search_filter",
               "type": "invalid_request",
               "link": "https://docs.meilisearch.com/errors#invalid_search_filter"
@@ -1762,7 +1954,7 @@ async fn test_nested_fields() {
             assert_eq!(code, 400, "{response}");
             snapshot!(json_string!(response), @r###"
             {
-              "message": "Index `[uuid]`: Attribute `nested` is not filterable. Available filterable attribute patterns are: `nested.machin`, `nested.object`, `title`.\n1:7 nested = \"I lied\"",
+              "message": "Index `[uuid]`: Attribute `nested` is not filterable. Available filterable attribute patterns are: `nested.machin`, `nested.object`, `title`.\n2-7 `\"nested\" = \"I lied\"`",
               "code": "invalid_search_filter",
               "type": "invalid_request",
               "link": "https://docs.meilisearch.com/errors#invalid_search_filter"
@@ -2167,6 +2359,7 @@ async fn ranking_score_bug_with_sort() {
     // Configure sortable attributes
     let (task, code) = index
         .update_settings(json!({
+            "rankingRules": ["typo", "words", "proximity", "attribute", "sort", "exactness"],
             "sortableAttributes": ["created"]
         }))
         .await;

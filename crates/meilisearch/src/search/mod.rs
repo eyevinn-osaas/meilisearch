@@ -1,35 +1,42 @@
 use core::fmt;
 use std::cmp::min;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ops::Not as _;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 
 use deserr::Deserr;
-use either::Either;
-use index_scheduler::RoFeatures;
+pub use federated::ProxyQuery;
+use index_scheduler::filter::parse_local_index_filter;
+use index_scheduler::{IndexScheduler, RoFeatures};
 use indexmap::IndexMap;
-use meilisearch_auth::IndexSearchRules;
+use meilisearch_auth::{AuthFilter, IndexSearchRules};
 use meilisearch_types::deserr::DeserrJsonError;
+use meilisearch_types::dynamic_search_rules::Conditions;
 use meilisearch_types::error::deserr_codes::*;
 use meilisearch_types::error::{Code, ResponseError};
 use meilisearch_types::heed::RoTxn;
 use meilisearch_types::index_uid::IndexUid;
 use meilisearch_types::locales::Locale;
+use meilisearch_types::milli::dynamic_search_rules::{ConditionOutcomes, RuleActions};
 use meilisearch_types::milli::index::{self, EmbeddingsWithMetadata, SearchParameters};
 use meilisearch_types::milli::progress::Progress;
 use meilisearch_types::milli::score_details::{ScoreDetails, ScoringStrategy};
+use meilisearch_types::milli::search::steps::{FacetDistributionStep, RetrieveIndexDataStep};
 use meilisearch_types::milli::vector::parsed_vectors::ExplicitVectors;
 use meilisearch_types::milli::vector::Embedder;
 use meilisearch_types::milli::{
-    Deadline, FacetValueHit, InternalError, OrderBy, PatternMatch, SearchForFacetValues, SearchStep,
+    filtered_matching_patterns, filtered_universe, make_document, AttributePatterns,
+    AttributeState, Deadline, DocumentId, Error, FacetValueHit, IndexFilter, InternalError,
+    MetadataBuilder, OrderBy, PatternMatch, SearchForFacetValues, UserError,
 };
 use meilisearch_types::settings::DEFAULT_PAGINATION_MAX_TOTAL_HITS;
 use meilisearch_types::{milli, Document};
 use milli::tokenizer::{Language, TokenizerBuilder};
 use milli::{
-    AscDesc, FieldId, FieldsIdsMap, Filter, FormatOptions, Index, LocalizedAttributesRule,
-    MatchBounds, MatcherBuilder, SortError, TermsMatchingStrategy, DEFAULT_VALUES_PER_FACET,
+    AscDesc, FieldId, FieldsIdsMap, FormatOptions, Index, LocalizedAttributesRule, MatchBounds,
+    MatcherBuilder, SortError, TermsMatchingStrategy, DEFAULT_VALUES_PER_FACET,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -39,12 +46,14 @@ mod mod_test;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::documents_retrieval::hydrate_documents;
 use crate::error::MeilisearchHttpError;
+use crate::search::federated::NetworkPartitioner;
 
-mod federated;
+pub mod federated;
 pub use federated::{
-    network_partition, perform_federated_search, FederatedSearch, FederatedSearchResult,
-    Federation, FederationOptions, MergeFacets, PROXY_SEARCH_HEADER, PROXY_SEARCH_HEADER_VALUE,
+    perform_federated_search, proxy, FederatedSearch, FederatedSearchResult, Federation,
+    FederationOptions, MergeFacets, Partition, ShowFederationInfo,
 };
 
 mod ranking_rules;
@@ -60,156 +69,355 @@ pub const DEFAULT_HIGHLIGHT_POST_TAG: fn() -> String = || "</em>".to_string();
 pub const DEFAULT_SEMANTIC_RATIO: fn() -> SemanticRatio = || SemanticRatio(0.5);
 pub const INCLUDE_METADATA_HEADER: &str = "Meili-Include-Metadata";
 
-/// Configuration for personalized search results.
+/// Configuration for [personalized search](https://www.meilisearch.com/docs/learn/personalization/making_personalized_search_queries) results.
 ///
-/// When enabled, search results are tailored based on user context,
-/// providing different rankings and results for different user profiles.
-#[derive(Clone, Default, PartialEq, Deserr, ToSchema, Debug)]
-#[deserr(error = DeserrJsonError<InvalidSearchPersonalize>, rename_all = camelCase, deny_unknown_fields)]
+/// When enabled, results are tailored to the user profile described in `userContext`.
+#[routes::request(proxied, override_error = DeserrJsonError<InvalidSearchPersonalize>)]
+#[derive(Clone, Default, PartialEq, Debug)]
 pub struct Personalize {
-    /// A string describing the user context for personalization. This is
-    /// passed to the embedder to generate user-specific vectors that
-    /// influence search ranking. Example: user preferences, browsing
-    /// history, or demographic information.
-    #[deserr(error = DeserrJsonError<InvalidSearchPersonalizeUserContext>)]
+    /// String describing the user (e.g. preferences, behavior).
+    ///
+    /// Used to return different results for different profiles.
+    #[request(required, error = DeserrJsonError<InvalidSearchPersonalizeUserContext>)]
     pub user_context: String,
 }
 
-#[derive(Clone, Default, PartialEq, Deserr, ToSchema)]
-#[deserr(error = DeserrJsonError, rename_all = camelCase, deny_unknown_fields)]
+#[routes::request]
+#[derive(Clone, Default, PartialEq)]
 pub struct SearchQuery {
-    /// Query string
-    #[deserr(default, error = DeserrJsonError<InvalidSearchQ>)]
+    /// Sets the search terms.
+    ///
+    /// Meilisearch returns documents that match this query.
+    ///
+    /// The query supports [prefix search](https://www.meilisearch.com/docs/learn/engine/prefix) and [typo tolerance](https://www.meilisearch.com/docs/learn/relevancy/typo_tolerance_settings).
+    ///
+    /// Meilisearch only considers the first ten words; terms are normalized (lowercase, accents ignored).
+    ///
+    /// Omit or leave empty for a placeholder search: no query terms are applied, so Meilisearch returns all searchable documents in the index, ordered by [ranking rules](https://www.meilisearch.com/docs/learn/relevancy/ranking_rules).
+    ///
+    /// Enclose terms in double quotes (`"`) for phrase search: only documents containing that exact sequence of words are returned (e.g. `"Winter Feast"`).
+    ///
+    /// Use a minus sign (`-`) before a word or phrase to exclude it from results.
+    #[request(default, error = DeserrJsonError<InvalidSearchQ>)]
     pub q: Option<String>,
-    /// Search using a custom query vector
-    #[deserr(default, error = DeserrJsonError<InvalidSearchVector>)]
-    pub vector: Option<Vec<f32>>,
-    /// Perform AI-powered search queries with multimodal content
-    #[deserr(default, error = DeserrJsonError<InvalidSearchMedia>)]
-    pub media: Option<serde_json::Value>,
-    /// Hybrid search configuration combining keyword and semantic search.
-    /// Set `semanticRatio` to balance between keyword matching (0.0) and
-    /// semantic similarity (1.0). Requires an embedder to be configured.
-    #[deserr(default, error = DeserrJsonError<InvalidSearchHybridQuery>)]
-    #[schema(value_type = Option<HybridQuery>)]
-    pub hybrid: Option<HybridQuery>,
-    /// Number of documents to skip
-    #[deserr(default = DEFAULT_SEARCH_OFFSET(), error = DeserrJsonError<InvalidSearchOffset>)]
-    #[schema(default = DEFAULT_SEARCH_OFFSET)]
+    /// Number of documents to skip at the start of the results.
+    ///
+    /// Use together with `limit` for [pagination](https://www.meilisearch.com/docs/guides/front_end/pagination) (e.g. offset=20 and limit=20 returns results 21–40).
+    ///
+    /// This parameter is ignored when `page` or `hitsPerPage` is set; in that case the response includes `totalHits` and `totalPages` instead of `estimatedTotalHits`.
+    #[request(default = DEFAULT_SEARCH_OFFSET(), schema_default = DEFAULT_SEARCH_OFFSET, error = DeserrJsonError<InvalidSearchOffset>)]
     pub offset: usize,
-    /// Maximum number of documents returned
-    #[deserr(default = DEFAULT_SEARCH_LIMIT(), error = DeserrJsonError<InvalidSearchLimit>)]
-    #[schema(default = DEFAULT_SEARCH_LIMIT)]
+    /// Maximum number of documents to return in the response.
+    ///
+    /// Use with `offset` for [pagination](https://www.meilisearch.com/docs/guides/front_end/pagination).
+    ///
+    /// This parameter is ignored when `page` or `hitsPerPage` is set. The value cannot exceed the index [maxTotalHits](https://www.meilisearch.com/docs/reference/api/settings/update-pagination#body-max-total-hits-one-of-0) setting.
+    #[request(default = DEFAULT_SEARCH_LIMIT(), schema_default = DEFAULT_SEARCH_LIMIT, error = DeserrJsonError<InvalidSearchLimit>)]
     pub limit: usize,
-    /// Request a specific page of results
-    #[deserr(default, error = DeserrJsonError<InvalidSearchPage>)]
+    /// Request a specific results page (1-indexed).
+    ///
+    /// Use together with `hitsPerPage`.
+    ///
+    /// When this parameter is set, the response includes `totalHits` and `totalPages` instead of `estimatedTotalHits`.
+    ///
+    /// `page` and `hitsPerPage` take precedence over `offset` and `limit`.
+    #[request(default, error = DeserrJsonError<InvalidSearchPage>)]
     pub page: Option<usize>,
-    /// Maximum number of documents returned for a page
-    #[deserr(default, error = DeserrJsonError<InvalidSearchHitsPerPage>)]
+    /// Maximum number of documents per page for [pagination](https://www.meilisearch.com/docs/guides/front_end/pagination).
+    ///
+    /// This value determines `totalPages`; use it together with `page`.
+    ///
+    /// When set, the response includes `totalHits` and `totalPages`.
+    ///
+    /// Set to 0 to obtain the exhaustive `totalHits` count without returning any documents.
+    #[request(default, error = DeserrJsonError<InvalidSearchHitsPerPage>)]
     pub hits_per_page: Option<usize>,
-    /// Attributes to display in the returned documents
-    #[deserr(default, error = DeserrJsonError<InvalidSearchAttributesToRetrieve>)]
+    /// List of attributes to include in each returned document.
+    ///
+    /// Use `["*"]` to return all attributes; if not set, the index [displayed attributes](https://www.meilisearch.com/docs/learn/relevancy/displayed_searchable_attributes) list is used.
+    ///
+    /// Attributes that are not in [displayedAttributes](https://www.meilisearch.com/docs/reference/api/settings/update-all-settings#body-displayed-attributes-one-of-0) are omitted from the response.
+    #[request(default, error = DeserrJsonError<InvalidSearchAttributesToRetrieve>)]
     pub attributes_to_retrieve: Option<BTreeSet<String>>,
-    /// Return document and query vector data
-    #[deserr(default, error = DeserrJsonError<InvalidSearchRetrieveVectors>)]
-    pub retrieve_vectors: bool,
-    /// Attributes whose values have to be cropped
-    #[deserr(default, error = DeserrJsonError<InvalidSearchAttributesToCrop>)]
+    /// Attributes whose values should be cropped to a short excerpt.
+    ///
+    /// The cropped text appears in each hit's `_formatted` object.
+    ///
+    /// Length is controlled by `cropLength`, or you can override it per attribute with the `attribute:length` syntax.
+    ///
+    /// Use `["*"]` to crop all attributes in `attributesToRetrieve`.
+    ///
+    /// When possible, the crop is centered around the matching terms.
+    #[request(default, error = DeserrJsonError<InvalidSearchAttributesToCrop>)]
     pub attributes_to_crop: Option<Vec<String>>,
-    /// Maximum length of cropped value in words
-    #[deserr(error = DeserrJsonError<InvalidSearchCropLength>, default = DEFAULT_CROP_LENGTH())]
-    #[schema(default = DEFAULT_CROP_LENGTH)]
+    /// Maximum number of words to include in cropped values.
+    ///
+    /// This parameter only applies when `attributesToCrop` is set.
+    ///
+    /// Both query terms and [stop words](https://www.meilisearch.com/docs/reference/api/settings/update-all-settings#body-stop-words-one-of-0) count toward this length.
+    #[request(error = DeserrJsonError<InvalidSearchCropLength>, default = DEFAULT_CROP_LENGTH(), schema_default = DEFAULT_CROP_LENGTH)]
     pub crop_length: usize,
-    /// Highlight matching terms contained in an attribute
-    #[deserr(default, error = DeserrJsonError<InvalidSearchAttributesToHighlight>)]
-    pub attributes_to_highlight: Option<HashSet<String>>,
-    /// Return matching terms location
-    #[deserr(default, error = DeserrJsonError<InvalidSearchShowMatchesPosition>)]
-    pub show_matches_position: bool,
-    /// Display the global ranking score of a document
-    #[deserr(default, error = DeserrJsonError<InvalidSearchShowRankingScore>)]
-    pub show_ranking_score: bool,
-    /// Adds a detailed global ranking score field
-    #[deserr(default, error = DeserrJsonError<InvalidSearchShowRankingScoreDetails>)]
-    pub show_ranking_score_details: bool,
-    /// Experimental: Whether this query should be performed on the whole network or locally.
+    /// String used to mark crop boundaries in cropped text.
     ///
-    /// When performing the query on the whole network, this is "as-if" a remote federated search were performed,
-    /// such that all shards are covered, and such that documents are deduplicated across the remotes.
+    /// If null or empty, no markers are inserted.
     ///
-    /// # Response
-    ///
-    /// The response will have the same shape as a federated search response.
-    ///
-    /// # Edition
-    ///
-    /// This feature is available in the Enterprise Edition.
-    ///
-    /// # Experimental
-    ///
-    /// - Setting this parameter to a value different from the default requires the `network` experimental feature.
-    ///
-    /// # Values
-    ///
-    /// - `Some(true)`: Use the whole network for this query.
-    /// - `Some(false)`: Make this query local.
-    /// - `None` (default): Same as `Some(false)`.
-    ///
-    /// # Assumptions when using the network
-    ///
-    /// Network queries assume that the following is true:
-    ///
-    /// - the target index exists with compatible settings on all remotes of the network.
-    /// - any document with the same document id between two remotes have the same content and can be deduplicated.
-    #[deserr(default, error = DeserrJsonError<InvalidSearchUseNetwork>)]
-    pub use_network: Option<bool>,
-    /// Filter queries by an attribute's value
-    #[deserr(default, error = DeserrJsonError<InvalidSearchFilter>)]
-    pub filter: Option<Value>,
-    /// Sort search results by an attribute's value
-    #[deserr(default, error = DeserrJsonError<InvalidSearchSort>)]
-    pub sort: Option<Vec<String>>,
-    /// Restrict search to documents with unique values of specified
-    /// attribute
-    #[deserr(default, error = DeserrJsonError<InvalidSearchDistinct>)]
-    pub distinct: Option<String>,
-    /// Display the count of matches per facet
-    #[deserr(default, error = DeserrJsonError<InvalidSearchFacets>)]
-    pub facets: Option<Vec<String>>,
-    /// String inserted at the start of a highlighted term
-    #[deserr(error = DeserrJsonError<InvalidSearchHighlightPreTag>, default = DEFAULT_HIGHLIGHT_PRE_TAG())]
-    #[schema(default = DEFAULT_HIGHLIGHT_PRE_TAG)]
-    pub highlight_pre_tag: String,
-    /// String inserted at the end of a highlighted term
-    #[deserr(error = DeserrJsonError<InvalidSearchHighlightPostTag>, default = DEFAULT_HIGHLIGHT_POST_TAG())]
-    #[schema(default = DEFAULT_HIGHLIGHT_POST_TAG)]
-    pub highlight_post_tag: String,
-    /// String marking crop boundaries
-    #[deserr(error = DeserrJsonError<InvalidSearchCropMarker>, default = DEFAULT_CROP_MARKER())]
-    #[schema(default = DEFAULT_CROP_MARKER)]
+    /// Markers are only added where content was actually removed.
+    #[request(error = DeserrJsonError<InvalidSearchCropMarker>, default = DEFAULT_CROP_MARKER(), schema_default = DEFAULT_CROP_MARKER)]
     pub crop_marker: String,
-    /// Strategy used to match query terms within documents
-    #[deserr(default, error = DeserrJsonError<InvalidSearchMatchingStrategy>)]
+    /// Attributes in which matching query terms should be highlighted.
+    ///
+    /// The highlighted text appears in each hit's `_formatted` object.
+    ///
+    /// Use `["*"]` to highlight in all attributes from `attributesToRetrieve`.
+    ///
+    /// By default, matches are wrapped in `<em>` and `</em>`; you can override this with `highlightPreTag` and `highlightPostTag`.
+    ///
+    /// Highlighting also applies to [synonyms](https://www.meilisearch.com/docs/learn/relevancy/synonyms) and [stop words](https://www.meilisearch.com/docs/reference/api/settings/update-all-settings#body-stop-words-one-of-0).
+    ///
+    /// Supported value types are string, number, array, and object.
+    ///
+    /// Note: highlights matches within all listed attributes, even those not in `searchableAttributes`.
+    #[request(default, error = DeserrJsonError<InvalidSearchAttributesToHighlight>)]
+    pub attributes_to_highlight: Option<HashSet<String>>,
+    /// String to insert before each highlighted term.
+    ///
+    /// Can be any string (e.g. `<strong>`, `*`).
+    ///
+    /// If null or empty, nothing is inserted at the start of a match.
+    #[request(error = DeserrJsonError<InvalidSearchHighlightPreTag>, default = DEFAULT_HIGHLIGHT_PRE_TAG(), schema_default = DEFAULT_HIGHLIGHT_PRE_TAG)]
+    pub highlight_pre_tag: String,
+    /// String to insert after each highlighted term.
+    ///
+    /// Should be used together with `highlightPreTag` to avoid malformed output (e.g. unclosed HTML tags).
+    #[request(error = DeserrJsonError<InvalidSearchHighlightPostTag>, default = DEFAULT_HIGHLIGHT_POST_TAG(), schema_default = DEFAULT_HIGHLIGHT_POST_TAG)]
+    pub highlight_post_tag: String,
+    /// When true, each hit includes a `_matchesPosition` object with the byte offset (`start` and `length`) of each matched term.
+    ///
+    /// This is useful when you need custom highlighting.
+    ///
+    /// Note: reports match positions in all attributes, even non-searchable ones. Positions are measured in bytes, not characters.
+    #[request(default, error = DeserrJsonError<InvalidSearchShowMatchesPosition>)]
+    pub show_matches_position: bool,
+    /// A [filter](https://www.meilisearch.com/docs/learn/filtering_and_sorting/filter_search_results) expression to narrow results.
+    ///
+    /// All attributes used in the expression must be in [filterableAttributes](https://www.meilisearch.com/docs/reference/api/settings/update-all-settings#body-filterable-attributes-one-of-0).
+    ///
+    /// You can pass a string (e.g. `"(genres = horror OR genres = mystery) AND director = 'Jordan Peele'"`) or an array (e.g. `[["genres = horror", "genres = mystery"], "director = 'Jordan Peele'"]`).
+    ///
+    /// For [geo search](https://www.meilisearch.com/docs/learn/filtering_and_sorting/geosearch), use `_geoRadius(lat, lng, distance_in_meters)`, `_geoBoundingBox([lat,lng],[lat,lng])`, or `_geoPolygon([lat,lng], ...)` (GeoJSON only for polygon).
+    #[request(default, error = DeserrJsonError<InvalidSearchFilter>)]
+    pub filter: Option<Value>,
+    /// Sort results by one or more attributes and their order.
+    ///
+    /// Use the format `["attribute:asc", "attribute:desc"]`; only attributes in [sortableAttributes](https://www.meilisearch.com/docs/reference/api/settings/update-all-settings#body-sortable-attributes-one-of-0) can be used.
+    ///
+    /// For [geo search](https://www.meilisearch.com/docs/learn/filtering_and_sorting/geosearch), use `_geoPoint(lat,lng):asc` or `:desc`; the response then includes `_geoDistance` in meters.
+    ///
+    /// The first attribute in the list has precedence.
+    ///
+    /// See [sorting search results](https://www.meilisearch.com/docs/learn/filtering_and_sorting/sort_search_results).
+    #[request(default, error = DeserrJsonError<InvalidSearchSort>)]
+    pub sort: Option<Vec<String>>,
+    /// Return only one document per distinct value of the given attribute (e.g. deduplicate by product_id).
+    ///
+    /// The attribute must be in [filterableAttributes](https://www.meilisearch.com/docs/reference/api/settings/update-all-settings#body-filterable-attributes-one-of-0).
+    ///
+    /// This overrides the index [distinctAttribute](https://www.meilisearch.com/docs/reference/api/settings/update-all-settings#body-distinct-attribute-one-of-0) setting for this request.
+    ///
+    /// See [distinct attribute](https://www.meilisearch.com/docs/learn/relevancy/distinct_attribute).
+    #[request(default, error = DeserrJsonError<InvalidSearchDistinct>)]
+    pub distinct: Option<String>,
+    /// Return the count of matches per facet value for the listed attributes.
+    ///
+    /// The response includes `facetDistribution` and, for numeric facets, `facetStats` (min/max).
+    ///
+    /// This route also supports patterns, i.e., "title", "dogs.*", "*", which can match over the [filterableAttributes](https://www.meilisearch.com/docs/reference/api/settings/update-all-settings#body-filterable-attributes-one-of-0).
+    ///
+    /// The number of values returned per facet is limited by the index [maxValuesPerFacet](https://www.meilisearch.com/docs/reference/api/settings/update-faceting#body-max-values-per-facet-one-of-0) setting; attributes not in filterableAttributes are ignored.
+    ///
+    /// More info: [faceting](https://www.meilisearch.com/docs/learn/filtering_and_sorting/search_with_facet_filters).
+    #[request(default, error = DeserrJsonError<InvalidSearchFacets>)]
+    pub facets: Option<AttributePatterns>,
+    /// How to match query terms when there are not enough results to satisfy `limit`.
+    ///
+    /// **`last`**: Returns documents containing all query terms first. If there are not enough such results, Meilisearch removes one query term at a time, starting from the end of the query (e.g. for "big fat cat", then "big fat", then "big").
+    ///
+    /// **`all`**: Only returns documents that contain all query terms. Meilisearch does not relax the query even if fewer than `limit` documents match.
+    ///
+    /// **`frequency`**: Returns documents containing all query terms first. If there are not enough, removes one term at a time starting with the word that is most frequent in the dataset, giving more weight to rarer terms (e.g. in "white cotton shirt", prioritizes documents containing "white" if "shirt" is very common).
+    ///
+    /// Default: `last`.
+    #[request(default, error = DeserrJsonError<InvalidSearchMatchingStrategy>)]
     pub matching_strategy: MatchingStrategy,
-    /// Restrict search to the specified attributes
-    #[deserr(default, error = DeserrJsonError<InvalidSearchAttributesToSearchOn>)]
+    /// Restrict the search to the listed attributes only.
+    ///
+    /// Each attribute must be in the index [searchable attributes](https://www.meilisearch.com/docs/learn/relevancy/displayed_searchable_attributes) list.
+    ///
+    /// The order of attributes in this parameter does not affect relevancy.
+    #[request(default, error = DeserrJsonError<InvalidSearchAttributesToSearchOn>)]
     pub attributes_to_search_on: Option<Vec<String>>,
-    /// Minimum ranking score threshold (0.0 to 1.0) that documents must
-    /// achieve to be included in results. Documents with scores below this
-    /// threshold are excluded. Useful for filtering out low-relevance
-    /// results.
-    #[deserr(default, error = DeserrJsonError<InvalidSearchRankingScoreThreshold>)]
-    #[schema(value_type = Option<f64>)]
+    /// Stop the search at the first document whose [ranking score](https://www.meilisearch.com/docs/learn/relevancy/ranking_score) is below this value (between 0.0 and 1.0).
+    /// All the documents after this document are excluded from the hits.
+    ///
+    /// Excluded hits do not count toward `estimatedTotalHits`, `totalHits`, or facet distribution.
+    ///
+    /// When used together with `page` and `hitsPerPage`, this parameter may reduce performance because Meilisearch must score all matching documents.
+    #[request(default, error = DeserrJsonError<InvalidSearchRankingScoreThreshold>, schema_type = Option<f64>)]
     pub ranking_score_threshold: Option<RankingScoreThreshold>,
-    /// Explicitly specify languages used in a query
-    #[deserr(default, error = DeserrJsonError<InvalidSearchLocales>)]
+    /// Explicitly specify the language(s) of the query.
+    ///
+    /// Pass an array of [supported ISO-639 locales](https://www.meilisearch.com/docs/reference/api/settings/update-all-settings#body-localized-attributes-one-of-0).
+    ///
+    /// This overrides auto-detection; use it when auto-detection is wrong for the query or the documents.
+    ///
+    /// See also the [localizedAttributes](https://www.meilisearch.com/docs/reference/api/settings/list-all-settings#response-localized-attributes-one-of-0) settings and [Language](https://www.meilisearch.com/docs/learn/resources/language).
+    #[request(default, error = DeserrJsonError<InvalidSearchLocales>)]
     pub locales: Option<Vec<Locale>>,
-    /// Enables personalized search results based on user context. When
-    /// provided, the search uses AI to tailor results to the user's
-    /// profile, preferences, or behavior described in `userContext`.
-    #[deserr(default, error = DeserrJsonError<InvalidSearchPersonalize>, default)]
-    #[schema(value_type = Option<Personalize>)]
+    /// [Hybrid search](https://www.meilisearch.com/docs/learn/ai_powered_search/getting_started_with_ai_search): combines keyword and semantic search.
+    ///
+    /// The `embedder` field (required) must match an embedder name in index settings.
+    ///
+    /// The `semanticRatio` field controls the balance: 0.0 means keyword-only results, 1.0 means semantic-only.
+    ///
+    /// When `q` is empty and `semanticRatio` is greater than 0, Meilisearch performs a pure semantic search.
+    ///
+    /// The `semanticRatio` field defaults to `0.5`. A value of `0.0` uses keyword-only results; `1.0` uses semantic-only results.
+    #[request(default, error = DeserrJsonError<InvalidSearchHybridQuery>)]
+    pub hybrid: Option<HybridQuery>,
+    /// Custom query vector for [vector or hybrid search](https://www.meilisearch.com/docs/learn/ai_powered_search/getting_started_with_ai_search).
+    ///
+    /// The array length must match the dimensions of the embedder configured in the index.
+    ///
+    /// This parameter is mandatory when using a [user-provided embedder](https://www.meilisearch.com/docs/learn/ai_powered_search/search_with_user_provided_embeddings).
+    ///
+    /// When used with `hybrid`, documents are ranked by vector similarity.
+    ///
+    /// You can also use it to override an embedder's automatic vector generation.
+    #[request(default, error = DeserrJsonError<InvalidSearchVector>)]
+    pub vector: Option<Vec<f32>>,
+    /// When true, the response includes document and query embeddings in each hit's `_vectors` field.
+    ///
+    /// The `_vectors` field must be listed in [displayedAttributes](https://www.meilisearch.com/docs/reference/api/settings/update-all-settings#body-displayed-attributes-one-of-0) for it to appear.
+    #[request(default, error = DeserrJsonError<InvalidSearchRetrieveVectors>)]
+    pub retrieve_vectors: bool,
+    /// For [multimodal search](https://www.meilisearch.com/docs/learn/ai_powered_search/image_search_with_multimodal_embeddings): provide data (e.g. image, text) that populates a single search fragment configured in index settings.
+    ///
+    /// A search fragment is a named slot that defines which media or fields are sent to the embedder.
+    ///
+    /// An embedder is required; this parameter is incompatible with `vector`.
+    ///
+    /// POST only.
+    #[request(default, error = DeserrJsonError<InvalidSearchMedia>)]
+    pub media: Option<serde_json::Value>,
+    /// [Personalized search](https://www.meilisearch.com/docs/learn/personalization/making_personalized_search_queries): provide an object with a `userContext` field (a string describing the user, e.g. preferences or behavior).
+    ///
+    /// Results are then tailored to that profile.
+    ///
+    /// Personalization must be [enabled](https://www.meilisearch.com/docs/reference/api/experimental-features/configure-experimental-features) (e.g. Cohere key for self-hosted instances).
+    #[request(default, error = DeserrJsonError<InvalidSearchPersonalize>)]
     pub personalize: Option<Personalize>,
+    /// When `true`, runs the query on the whole network (all shards covered exactly once).
+    ///
+    /// When `false`, the query runs locally.
+    ///
+    /// When omitted or `null`, the default value depends on whether the sharding is enabled for the instance:
+    ///
+    /// - If the instance has sharding enabled (has a leader), defaults to `true`.
+    /// - Otherwise defaults to `false`.
+    ///
+    /// It also requires the `network` [experimental feature](http://localhost:3000/reference/api/experimental-features/configure-experimental-features).
+    ///
+    /// Values: `true` = use the whole network; `false` = local, default = see above.
+    ///
+    /// When using the network, the index must exist with compatible settings on all remotes.
+    #[request(default, error = DeserrJsonError<InvalidSearchUseNetwork>)]
+    pub use_network: Option<bool>,
+    /// When true, each document includes a `_rankingScore` between 0.0 and 1.0; a higher value means the document is more relevant.
+    ///
+    /// See [ranking score](https://www.meilisearch.com/docs/learn/relevancy/ranking_score).
+    ///
+    /// The `sort` ranking rule does not affect the value of `_rankingScore`.
+    #[request(default, error = DeserrJsonError<InvalidSearchShowRankingScore>)]
+    pub show_ranking_score: bool,
+    /// When true, each document includes `_rankingScoreDetails`, which breaks down the score contribution of each [ranking rule](https://www.meilisearch.com/docs/learn/relevancy/ranking_rules).
+    ///
+    /// Useful for debugging relevancy.
+    #[request(default, error = DeserrJsonError<InvalidSearchShowRankingScoreDetails>)]
+    pub show_ranking_score_details: bool,
+    /// When true, the response includes a `performanceDetails` object with a timing breakdown of the query processing.
+    #[request(default, error = DeserrJsonError<InvalidSearchShowPerformanceDetails>)]
+    pub show_performance_details: bool,
+    /// An inline [search rule](/capabilities/search_rules/overview) to apply to this query.
+    ///
+    /// - Requires the `dynamicSearchRule` experimental feature
+    /// - Inline rules require the Enterprise Edition of Meilisearch.
+    #[request(default)]
+    pub inline_rule: Option<InlineDynamicSearchRule>,
+}
+
+/// Helper trait for queries that can be networked.
+pub trait NetworkableQuery {
+    /// Required method: reference to the `useNetwork` optional boolean.
+    fn use_network_field(&mut self) -> &mut Option<bool>;
+
+    /// Required method: whether this query already explicitly specifies a remote.
+    fn has_remote(&self) -> bool;
+
+    /// Provided method: whether or not the method should be networked.
+    ///
+    /// Factor some logic so that callers don't have to reimplement for federated and single search.
+    fn must_use_network(
+        &mut self,
+        network_partitioner: &NetworkPartitioner,
+        features: &RoFeatures,
+    ) -> Result<bool, ResponseError> {
+        // as `useNetwork` is going to default to `true` if missing in some cases,
+        // taking its value is not sufficient to prevent recursion in all cases.
+        // so we will fix-up its value to explicitly false when needed.
+        let use_network = *self.use_network_field();
+        if use_network.is_some() {
+            features.check_network("passing `useNetwork` in a search query")?
+        }
+
+        // depending on the whether we're in a sharding context or not, we need a different
+        // fixup value for the use network field to prevent recursion,
+        // and we have a different default value.
+
+        let default = if network_partitioner.sharding() {
+            *self.use_network_field() = Some(false);
+            true
+        } else {
+            *self.use_network_field() = None;
+            false
+        };
+
+        // **after we fixed-up the network field**, we can return immediately if there's an explicit remote.
+        if self.has_remote() {
+            return Ok(false);
+        }
+
+        Ok(use_network.unwrap_or(default))
+    }
+}
+
+impl NetworkableQuery for SearchQuery {
+    fn use_network_field(&mut self) -> &mut Option<bool> {
+        &mut self.use_network
+    }
+
+    fn has_remote(&self) -> bool {
+        false
+    }
+}
+
+impl NetworkableQuery for SearchQueryWithIndex {
+    fn use_network_field(&mut self) -> &mut Option<bool> {
+        &mut self.use_network
+    }
+
+    fn has_remote(&self) -> bool {
+        self.federation_options.as_ref().and_then(|opt| opt.remote.as_ref()).is_some()
+    }
 }
 
 impl From<SearchParameters> for SearchQuery {
@@ -225,41 +433,43 @@ impl From<SearchParameters> for SearchQuery {
         } = parameters;
 
         SearchQuery {
+            q: None,
+            offset: DEFAULT_SEARCH_OFFSET(),
+            limit: limit.unwrap_or_else(DEFAULT_SEARCH_LIMIT),
+            page: None,
+            hits_per_page: None,
+            attributes_to_retrieve: None,
+            attributes_to_crop: None,
+            crop_length: DEFAULT_CROP_LENGTH(),
+            crop_marker: DEFAULT_CROP_MARKER(),
+            attributes_to_highlight: None,
+            highlight_pre_tag: DEFAULT_HIGHLIGHT_PRE_TAG(),
+            highlight_post_tag: DEFAULT_HIGHLIGHT_POST_TAG(),
+            show_matches_position: false,
+            filter: None,
+            sort,
+            distinct,
+            facets: None,
+            matching_strategy: matching_strategy.map(MatchingStrategy::from).unwrap_or_default(),
+            attributes_to_search_on,
+            ranking_score_threshold: ranking_score_threshold.map(RankingScoreThreshold::from),
+            locales: None,
             hybrid: hybrid.map(|index::HybridQuery { semantic_ratio, embedder }| HybridQuery {
                 semantic_ratio: SemanticRatio::try_from(semantic_ratio)
                     .ok()
                     .unwrap_or_else(DEFAULT_SEMANTIC_RATIO),
                 embedder,
             }),
-            limit: limit.unwrap_or_else(DEFAULT_SEARCH_LIMIT),
-            sort,
-            distinct,
-            matching_strategy: matching_strategy.map(MatchingStrategy::from).unwrap_or_default(),
-            attributes_to_search_on,
-            ranking_score_threshold: ranking_score_threshold.map(RankingScoreThreshold::from),
-            q: None,
             vector: None,
-            media: None,
-            offset: DEFAULT_SEARCH_OFFSET(),
-            page: None,
-            hits_per_page: None,
-            attributes_to_retrieve: None,
             retrieve_vectors: false,
-            attributes_to_crop: None,
-            crop_length: DEFAULT_CROP_LENGTH(),
-            attributes_to_highlight: None,
-            show_matches_position: false,
-            show_ranking_score: false,
-            show_ranking_score_details: false,
-            filter: None,
-            facets: None,
-            highlight_pre_tag: DEFAULT_HIGHLIGHT_PRE_TAG(),
-            highlight_post_tag: DEFAULT_HIGHLIGHT_POST_TAG(),
-            crop_marker: DEFAULT_CROP_MARKER(),
-            locales: None,
+            media: None,
             personalize: None,
             // TODO: support `use_network` in chat route (not trivial)
             use_network: None,
+            show_ranking_score: false,
+            show_ranking_score_details: false,
+            show_performance_details: false,
+            inline_rule: None,
         }
     }
 }
@@ -315,34 +525,36 @@ impl fmt::Debug for SearchQuery {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
             q,
-            vector,
-            media,
-            hybrid,
             offset,
             limit,
             page,
             hits_per_page,
             attributes_to_retrieve,
-            retrieve_vectors,
             attributes_to_crop,
             crop_length,
+            crop_marker,
             attributes_to_highlight,
+            highlight_pre_tag,
+            highlight_post_tag,
             show_matches_position,
-            show_ranking_score,
-            show_ranking_score_details,
             filter,
             sort,
             distinct,
             facets,
-            highlight_pre_tag,
-            highlight_post_tag,
-            crop_marker,
             matching_strategy,
             attributes_to_search_on,
             ranking_score_threshold,
             locales,
+            hybrid,
+            vector,
+            retrieve_vectors,
+            media,
             personalize,
             use_network,
+            show_ranking_score,
+            show_ranking_score_details,
+            show_performance_details,
+            inline_rule,
         } = self;
 
         let mut debug = f.debug_struct("SearchQuery");
@@ -407,6 +619,9 @@ impl fmt::Debug for SearchQuery {
         if *show_ranking_score_details {
             debug.field("self.show_ranking_score_details", show_ranking_score_details);
         }
+        if *show_performance_details {
+            debug.field("show_performance_details", show_performance_details);
+        }
         debug.field("crop_length", &crop_length);
         if let Some(facets) = facets {
             debug.field("facets", &facets);
@@ -439,22 +654,25 @@ impl fmt::Debug for SearchQuery {
             debug.field("use_network", use_network);
         }
 
+        if let Some(inline_rule) = inline_rule {
+            debug.field("inline_rule", &inline_rule.uid);
+        }
+
         debug.finish()
     }
 }
 
 /// Hybrid search configuration for combining keyword and semantic search
-#[derive(Debug, Clone, Default, PartialEq, Deserr, ToSchema, Serialize)]
-#[deserr(error = DeserrJsonError<InvalidSearchHybridQuery>, rename_all = camelCase, deny_unknown_fields)]
-#[serde(rename_all = "camelCase")]
+#[routes::request(proxied, override_error = DeserrJsonError<InvalidSearchHybridQuery>)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct HybridQuery {
-    /// Balance between keyword search (0.0) and semantic search (1.0)
-    #[deserr(default, error = DeserrJsonError<InvalidSearchSemanticRatio>)]
-    #[schema(default, value_type = f32)]
-    #[serde(default)]
+    /// Balance between keyword search (0.0) and semantic search (1.0). Defaults to 0.5.
+    #[request(default, schema_type = f32, error = DeserrJsonError<InvalidSearchSemanticRatio>)]
     pub semantic_ratio: SemanticRatio,
-    /// Name of the embedder to use for semantic search
-    #[deserr(error = DeserrJsonError<InvalidSearchEmbedder>)]
+    /// Name of the embedder configured in index settings.
+    ///
+    /// Used for semantic part of the search.
+    #[request(required, error = DeserrJsonError<InvalidSearchEmbedder>)]
     pub embedder: String,
 }
 
@@ -586,110 +804,147 @@ impl SearchQuery {
 // This struct contains the fields of `SearchQuery` inline.
 // This is because neither deserr nor serde support `flatten` when using `deny_unknown_fields.
 // The `From<SearchQueryWithIndex>` implementation ensures both structs remain up to date.
-#[derive(Debug, Clone, Serialize, PartialEq, Deserr, ToSchema)]
-#[deserr(error = DeserrJsonError, rename_all = camelCase, deny_unknown_fields)]
-#[serde(rename_all = "camelCase")]
-#[schema(rename_all = "camelCase")]
+#[routes::request(proxied)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SearchQueryWithIndex {
     /// Index unique identifier
-    #[deserr(error = DeserrJsonError<InvalidIndexUid>, missing_field_error = DeserrJsonError::missing_index_uid)]
+    #[request(required, error = DeserrJsonError<InvalidIndexUid>, missing_field_error = DeserrJsonError::missing_index_uid)]
     pub index_uid: IndexUid,
     /// Query string
-    #[deserr(default, error = DeserrJsonError<InvalidSearchQ>)]
+    #[request(default, error = DeserrJsonError<InvalidSearchQ>)]
     pub q: Option<String>,
-    /// Search using a custom query vector
-    #[deserr(default, error = DeserrJsonError<InvalidSearchVector>)]
-    pub vector: Option<Vec<f32>>,
-    /// Perform AI-powered search queries with multimodal content
-    #[deserr(default, error = DeserrJsonError<InvalidSearchMedia>)]
-    pub media: Option<serde_json::Value>,
-    /// Hybrid search configuration combining keyword and semantic search.
-    /// Set `semanticRatio` to balance between keyword matching (0.0) and
-    /// semantic similarity (1.0). Requires an embedder to be configured.
-    #[deserr(default, error = DeserrJsonError<InvalidSearchHybridQuery>)]
-    #[schema(value_type = Option<HybridQuery>)]
-    pub hybrid: Option<HybridQuery>,
     /// Number of documents to skip
-    #[deserr(default, error = DeserrJsonError<InvalidSearchOffset>)]
+    #[request(default, error = DeserrJsonError<InvalidSearchOffset>)]
     pub offset: Option<usize>,
     /// Maximum number of documents returned
-    #[deserr(default, error = DeserrJsonError<InvalidSearchLimit>)]
+    #[request(default, error = DeserrJsonError<InvalidSearchLimit>)]
     pub limit: Option<usize>,
     /// Request a specific page of results
-    #[deserr(default, error = DeserrJsonError<InvalidSearchPage>)]
+    #[request(default, error = DeserrJsonError<InvalidSearchPage>)]
     pub page: Option<usize>,
     /// Maximum number of documents returned for a page
-    #[deserr(default, error = DeserrJsonError<InvalidSearchHitsPerPage>)]
+    #[request(default, error = DeserrJsonError<InvalidSearchHitsPerPage>)]
     pub hits_per_page: Option<usize>,
     /// Attributes to display in the returned documents
-    #[deserr(default, error = DeserrJsonError<InvalidSearchAttributesToRetrieve>)]
+    #[request(default, error = DeserrJsonError<InvalidSearchAttributesToRetrieve>)]
     pub attributes_to_retrieve: Option<BTreeSet<String>>,
-    /// Return document and query vector data
-    #[deserr(default, error = DeserrJsonError<InvalidSearchRetrieveVectors>)]
-    pub retrieve_vectors: bool,
     /// Attributes whose values have to be cropped
-    #[deserr(default, error = DeserrJsonError<InvalidSearchAttributesToCrop>)]
+    #[request(default, error = DeserrJsonError<InvalidSearchAttributesToCrop>)]
     pub attributes_to_crop: Option<Vec<String>>,
     /// Maximum length of cropped value in words
-    #[deserr(default, error = DeserrJsonError<InvalidSearchCropLength>, default = DEFAULT_CROP_LENGTH())]
+    #[request(default, error = DeserrJsonError<InvalidSearchCropLength>, default = DEFAULT_CROP_LENGTH())]
     pub crop_length: usize,
+    /// String marking crop boundaries
+    #[request(default, error = DeserrJsonError<InvalidSearchCropMarker>, default = DEFAULT_CROP_MARKER())]
+    pub crop_marker: String,
     /// Highlight matching terms contained in an attribute
-    #[deserr(default, error = DeserrJsonError<InvalidSearchAttributesToHighlight>)]
+    #[request(default, error = DeserrJsonError<InvalidSearchAttributesToHighlight>)]
     pub attributes_to_highlight: Option<HashSet<String>>,
-    /// Display the global ranking score of a document
-    #[deserr(default, error = DeserrJsonError<InvalidSearchShowRankingScore>, default)]
-    pub show_ranking_score: bool,
-    /// Adds a detailed global ranking score field
-    #[deserr(default, error = DeserrJsonError<InvalidSearchShowRankingScoreDetails>, default)]
-    pub show_ranking_score_details: bool,
-    #[deserr(default, error = DeserrJsonError<InvalidSearchUseNetwork>, default)]
-    pub use_network: Option<bool>,
+    /// String inserted at the start of a highlighted term
+    #[request(default, error = DeserrJsonError<InvalidSearchHighlightPreTag>, default = DEFAULT_HIGHLIGHT_PRE_TAG())]
+    pub highlight_pre_tag: String,
+    /// String inserted at the end of a highlighted term
+    #[request(default, error = DeserrJsonError<InvalidSearchHighlightPostTag>, default = DEFAULT_HIGHLIGHT_POST_TAG())]
+    pub highlight_post_tag: String,
     /// Return matching terms location
-    #[deserr(default, error = DeserrJsonError<InvalidSearchShowMatchesPosition>, default)]
+    #[request(default, error = DeserrJsonError<InvalidSearchShowMatchesPosition>, default)]
     pub show_matches_position: bool,
     /// Filter queries by an attribute's value
-    #[deserr(default, error = DeserrJsonError<InvalidSearchFilter>)]
+    #[request(default, error = DeserrJsonError<InvalidSearchFilter>)]
     pub filter: Option<Value>,
     /// Sort search results by an attribute's value
-    #[deserr(default, error = DeserrJsonError<InvalidSearchSort>)]
+    #[request(default, error = DeserrJsonError<InvalidSearchSort>)]
     pub sort: Option<Vec<String>>,
     /// Restrict search to documents with unique values of specified
     /// attribute
-    #[deserr(default, error = DeserrJsonError<InvalidSearchDistinct>)]
+    #[request(default, error = DeserrJsonError<InvalidSearchDistinct>)]
     pub distinct: Option<String>,
     /// Display the count of matches per facet
-    #[deserr(default, error = DeserrJsonError<InvalidSearchFacets>)]
-    pub facets: Option<Vec<String>>,
-    /// String inserted at the start of a highlighted term
-    #[deserr(default, error = DeserrJsonError<InvalidSearchHighlightPreTag>, default = DEFAULT_HIGHLIGHT_PRE_TAG())]
-    pub highlight_pre_tag: String,
-    /// String inserted at the end of a highlighted term
-    #[deserr(default, error = DeserrJsonError<InvalidSearchHighlightPostTag>, default = DEFAULT_HIGHLIGHT_POST_TAG())]
-    pub highlight_post_tag: String,
-    /// String marking crop boundaries
-    #[deserr(default, error = DeserrJsonError<InvalidSearchCropMarker>, default = DEFAULT_CROP_MARKER())]
-    pub crop_marker: String,
+    #[request(default, error = DeserrJsonError<InvalidSearchFacets>)]
+    pub facets: Option<AttributePatterns>,
     /// Strategy used to match query terms within documents
-    #[deserr(default, error = DeserrJsonError<InvalidSearchMatchingStrategy>, default)]
+    #[request(default, error = DeserrJsonError<InvalidSearchMatchingStrategy>)]
     pub matching_strategy: MatchingStrategy,
     /// Restrict search to the specified attributes
-    #[deserr(default, error = DeserrJsonError<InvalidSearchAttributesToSearchOn>, default)]
+    #[request(default, error = DeserrJsonError<InvalidSearchAttributesToSearchOn>)]
     pub attributes_to_search_on: Option<Vec<String>>,
-    /// Exclude results below the specified ranking score
-    #[deserr(default, error = DeserrJsonError<InvalidSearchRankingScoreThreshold>, default)]
-    #[schema(value_type = Option<f64>)]
+    /// Stop the search at the first document whose [ranking score](https://www.meilisearch.com/docs/learn/relevancy/ranking_score) is below this value (between 0.0 and 1.0).
+    /// All the documents after this document are excluded from the hits.
+    ///
+    /// Excluded hits do not count toward `estimatedTotalHits`, `totalHits`, or facet distribution.
+    ///
+    /// When used together with `page` and `hitsPerPage`, this parameter may reduce performance because Meilisearch must score all matching documents.
+    #[request(default, error = DeserrJsonError<InvalidSearchRankingScoreThreshold>, schema_type = Option<f64>)]
     pub ranking_score_threshold: Option<RankingScoreThreshold>,
     /// Languages to use for query tokenization
-    #[deserr(default, error = DeserrJsonError<InvalidSearchLocales>, default)]
+    #[request(default, error = DeserrJsonError<InvalidSearchLocales>)]
     pub locales: Option<Vec<Locale>>,
+    /// Hybrid search configuration combining keyword and semantic search.
+    /// Set `semanticRatio` to balance between keyword matching (0.0) and
+    /// semantic similarity (1.0). Requires an embedder to be configured.
+    #[request(default, error = DeserrJsonError<InvalidSearchHybridQuery>)]
+    pub hybrid: Option<HybridQuery>,
+    /// Search using a custom query vector
+    #[request(default, error = DeserrJsonError<InvalidSearchVector>)]
+    pub vector: Option<Vec<f32>>,
+    /// Return document and query vector data
+    #[request(default, error = DeserrJsonError<InvalidSearchRetrieveVectors>)]
+    pub retrieve_vectors: bool,
+    /// Perform AI-powered search queries with multimodal content
+    #[request(default, error = DeserrJsonError<InvalidSearchMedia>)]
+    pub media: Option<serde_json::Value>,
     /// Personalize search results
-    #[deserr(default, error = DeserrJsonError<InvalidSearchPersonalize>, default)]
-    #[serde(skip)]
+    #[request(default, error = DeserrJsonError<InvalidSearchPersonalize>, skip_serializing_if = "Option::is_none", )]
     pub personalize: Option<Personalize>,
+    /// When `true`, runs the query on the whole network (all shards covered exactly once).
+    ///
+    /// When `false`, the query runs locally.
+    ///
+    /// When omitted or `null`, the default value depends on whether the sharding is enabled for the instance:
+    ///
+    /// - If the instance has sharding enabled (has a leader), defaults to `true`.
+    /// - Otherwise defaults to `false`.
+    ///
+    /// It also requires the `network` [experimental feature](http://localhost:3000/reference/api/experimental-features/configure-experimental-features).
+    ///
+    /// Values: `true` = use the whole network; `false` = local, default = see above.
+    ///
+    /// When using the network, the index must exist with compatible settings on all remotes.
+    #[request(default, error = DeserrJsonError<InvalidSearchUseNetwork>)]
+    pub use_network: Option<bool>,
+    /// Display the global ranking score of a document
+    #[request(default, error = DeserrJsonError<InvalidSearchShowRankingScore>)]
+    pub show_ranking_score: bool,
+    /// Adds a detailed global ranking score field
+    #[request(default, error = DeserrJsonError<InvalidSearchShowRankingScoreDetails>)]
+    pub show_ranking_score_details: bool,
+    /// Adds a detailed performance details field
+    #[request(default, error = DeserrJsonError<InvalidSearchShowPerformanceDetails>)]
+    pub show_performance_details: Option<bool>,
     /// Federation options for multi-index search
-    #[deserr(default)]
-    #[schema(value_type = Option<FederationOptions>)]
+    #[request(default)]
     pub federation_options: Option<FederationOptions>,
+    /// An inline [search rule](/capabilities/search_rules/overview) to apply to this query.
+    ///
+    /// - Requires the `dynamicSearchRule` experimental feature
+    /// - Inline rules require the Enterprise Edition of Meilisearch.
+    #[request(default)]
+    pub inline_rule: Option<InlineDynamicSearchRule>,
+}
+
+#[routes::request(proxied)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlineDynamicSearchRule {
+    #[request(required)]
+    uid: IndexUid,
+    #[request(default)]
+    precedence: Option<u64>,
+    #[request(default = true)]
+    active: bool,
+    #[request(default, error = DeserrJsonError<InvalidDynamicSearchRuleConditions>)]
+    conditions: Conditions,
+    #[request(default)]
+    actions: RuleActions,
 }
 
 impl SearchQueryWithIndex {
@@ -707,8 +962,8 @@ impl SearchQueryWithIndex {
         }
     }
 
-    pub fn has_facets(&self) -> Option<&[String]> {
-        self.facets.as_deref().filter(|v| !v.is_empty())
+    pub fn has_facets(&self) -> Option<&AttributePatterns> {
+        self.facets.as_ref().filter(|v| !v.is_empty())
     }
 
     pub fn has_personalize(&self) -> bool {
@@ -716,8 +971,15 @@ impl SearchQueryWithIndex {
     }
 
     pub fn has_remote_and_use_network(&self) -> bool {
-        self.federation_options.as_ref().and_then(|opt| opt.remote.as_ref()).is_some()
-            && self.use_network == Some(true)
+        self.has_remote() && (self.use_network == Some(true))
+    }
+
+    pub fn has_show_performance_details(&self) -> bool {
+        self.show_performance_details.is_some()
+    }
+
+    fn has_distinct(&self) -> bool {
+        self.distinct.is_some()
     }
 
     pub fn from_index_query_federation(
@@ -727,137 +989,145 @@ impl SearchQueryWithIndex {
     ) -> Self {
         let SearchQuery {
             q,
-            vector,
-            media,
-            hybrid,
             offset,
             limit,
             page,
             hits_per_page,
             attributes_to_retrieve,
-            retrieve_vectors,
             attributes_to_crop,
             crop_length,
+            crop_marker,
             attributes_to_highlight,
+            highlight_pre_tag,
+            highlight_post_tag,
             show_matches_position,
-            show_ranking_score,
-            show_ranking_score_details,
             filter,
             sort,
             distinct,
             facets,
-            highlight_pre_tag,
-            highlight_post_tag,
-            crop_marker,
             matching_strategy,
             attributes_to_search_on,
             ranking_score_threshold,
             locales,
+            hybrid,
+            vector,
+            retrieve_vectors,
+            media,
             personalize,
             use_network,
+            show_ranking_score,
+            show_ranking_score_details,
+            show_performance_details,
+            inline_rule,
         } = query;
 
         SearchQueryWithIndex {
             index_uid,
             q,
-            vector,
-            media,
-            hybrid,
             offset: if offset == DEFAULT_SEARCH_OFFSET() { None } else { Some(offset) },
             limit: if limit == DEFAULT_SEARCH_LIMIT() { None } else { Some(limit) },
             page,
             hits_per_page,
             attributes_to_retrieve,
-            retrieve_vectors,
             attributes_to_crop,
             crop_length,
+            crop_marker,
             attributes_to_highlight,
-            show_ranking_score,
-            show_ranking_score_details,
+            highlight_pre_tag,
+            highlight_post_tag,
             show_matches_position,
             filter,
             sort,
             distinct,
             facets,
-            highlight_pre_tag,
-            highlight_post_tag,
-            crop_marker,
             matching_strategy,
             attributes_to_search_on,
             ranking_score_threshold,
             locales,
+            hybrid,
+            vector,
+            retrieve_vectors,
+            media,
             personalize,
-            federation_options,
             use_network,
+            show_ranking_score,
+            show_ranking_score_details,
+            inline_rule,
+            show_performance_details: show_performance_details.then_some(true),
+            federation_options,
         }
     }
 
     pub fn into_index_query_federation(self) -> (IndexUid, SearchQuery, Option<FederationOptions>) {
         let SearchQueryWithIndex {
             index_uid,
-            federation_options,
             q,
-            vector,
-            media,
             offset,
             limit,
             page,
             hits_per_page,
             attributes_to_retrieve,
-            retrieve_vectors,
             attributes_to_crop,
             crop_length,
+            crop_marker,
             attributes_to_highlight,
-            show_ranking_score,
-            show_ranking_score_details,
+            highlight_pre_tag,
+            highlight_post_tag,
             show_matches_position,
             filter,
             sort,
             distinct,
             facets,
-            highlight_pre_tag,
-            highlight_post_tag,
-            crop_marker,
             matching_strategy,
             attributes_to_search_on,
-            hybrid,
             ranking_score_threshold,
             locales,
+            hybrid,
+            vector,
+            retrieve_vectors,
+            media,
             personalize,
             use_network,
+            show_ranking_score,
+            show_ranking_score_details,
+            show_performance_details,
+            federation_options,
+            inline_rule,
         } = self;
         (
             index_uid,
             SearchQuery {
                 q,
-                vector,
-                media,
                 offset: offset.unwrap_or(DEFAULT_SEARCH_OFFSET()),
                 limit: limit.unwrap_or(DEFAULT_SEARCH_LIMIT()),
                 page,
                 hits_per_page,
                 attributes_to_retrieve,
-                retrieve_vectors,
                 attributes_to_crop,
                 crop_length,
+                crop_marker,
                 attributes_to_highlight,
-                show_ranking_score,
-                show_ranking_score_details,
+                highlight_pre_tag,
+                highlight_post_tag,
                 show_matches_position,
                 filter,
                 sort,
                 distinct,
                 facets,
-                highlight_pre_tag,
-                highlight_post_tag,
-                crop_marker,
                 matching_strategy,
                 attributes_to_search_on,
-                hybrid,
                 ranking_score_threshold,
                 locales,
+                hybrid,
+                vector,
+                retrieve_vectors,
+                media,
                 personalize,
                 use_network,
+                show_ranking_score,
+                show_ranking_score_details,
+                inline_rule,
+                show_performance_details: show_performance_details.unwrap_or_default(),
                 // do not use ..Default::default() here,
                 // rather add any missing field from `SearchQuery` to `SearchQueryWithIndex`
             },
@@ -867,44 +1137,45 @@ impl SearchQueryWithIndex {
 }
 
 /// Request body for similar document search
-#[derive(Debug, Clone, PartialEq, Deserr, ToSchema)]
-#[deserr(error = DeserrJsonError, rename_all = camelCase, deny_unknown_fields)]
+#[routes::request]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SimilarQuery {
     /// Document ID to find similar documents for
-    #[deserr(error = DeserrJsonError<InvalidSimilarId>)]
-    #[schema(value_type = String)]
+    #[request(required, schema_type = String, error = DeserrJsonError<InvalidSimilarId>)]
     pub id: serde_json::Value,
     /// Number of documents to skip
-    #[deserr(default = DEFAULT_SEARCH_OFFSET(), error = DeserrJsonError<InvalidSimilarOffset>)]
+    #[request(default = DEFAULT_SEARCH_OFFSET(), schema_default = DEFAULT_SEARCH_OFFSET, error = DeserrJsonError<InvalidSimilarOffset>)]
     pub offset: usize,
     /// Maximum number of documents returned
-    #[deserr(default = DEFAULT_SEARCH_LIMIT(), error = DeserrJsonError<InvalidSimilarLimit>)]
+    #[request(default = DEFAULT_SEARCH_LIMIT(), schema_default = DEFAULT_SEARCH_LIMIT, error = DeserrJsonError<InvalidSimilarLimit>)]
     pub limit: usize,
     /// Filter queries by an attribute's value
-    #[deserr(default, error = DeserrJsonError<InvalidSimilarFilter>)]
+    #[request(default, error = DeserrJsonError<InvalidSimilarFilter>)]
     pub filter: Option<Value>,
     /// Name of the embedder to use for semantic similarity
-    #[deserr(error = DeserrJsonError<InvalidSimilarEmbedder>)]
+    #[request(required, error = DeserrJsonError<InvalidSimilarEmbedder>)]
     pub embedder: String,
     /// Attributes to display in the returned documents
-    #[deserr(default, error = DeserrJsonError<InvalidSimilarAttributesToRetrieve>)]
+    #[request(default, error = DeserrJsonError<InvalidSimilarAttributesToRetrieve>)]
     pub attributes_to_retrieve: Option<BTreeSet<String>>,
     /// Return document vector data
-    #[deserr(default, error = DeserrJsonError<InvalidSimilarRetrieveVectors>)]
+    #[request(default, error = DeserrJsonError<InvalidSimilarRetrieveVectors>)]
     pub retrieve_vectors: bool,
     /// Display the global ranking score of a document
-    #[deserr(default, error = DeserrJsonError<InvalidSimilarShowRankingScore>, default)]
+    #[request(default, error = DeserrJsonError<InvalidSimilarShowRankingScore>)]
     pub show_ranking_score: bool,
     /// Adds a detailed global ranking score field
-    #[deserr(default, error = DeserrJsonError<InvalidSimilarShowRankingScoreDetails>, default)]
+    #[request(default, error = DeserrJsonError<InvalidSimilarShowRankingScoreDetails>)]
     pub show_ranking_score_details: bool,
+    /// Adds a detailed performance details field
+    #[request(default, error = DeserrJsonError<InvalidSimilarShowPerformanceDetails>)]
+    pub show_performance_details: bool,
     /// Excludes results with low ranking scores
-    #[deserr(default, error = DeserrJsonError<InvalidSimilarRankingScoreThreshold>, default)]
-    #[schema(value_type = f64)]
+    #[request(default, error = DeserrJsonError<InvalidSimilarRankingScoreThreshold>, schema_type = f64)]
     pub ranking_score_threshold: Option<RankingScoreThresholdSimilar>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ExternalDocumentId(String);
 
 impl AsRef<str> for ExternalDocumentId {
@@ -936,9 +1207,8 @@ impl TryFrom<Value> for ExternalDocumentId {
 }
 
 /// Strategy used to match query terms within documents
-#[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Deserr, ToSchema, Serialize)]
-#[deserr(rename_all = camelCase)]
-#[serde(rename_all = "camelCase")]
+#[routes::request(no_error, proxied)]
+#[derive(Default, Debug, Copy, Clone, PartialEq, Eq)]
 pub enum MatchingStrategy {
     /// Remove query words from last to first
     #[default]
@@ -977,9 +1247,16 @@ pub enum FacetValuesSort {
     #[default]
     Alpha,
     /// Facet values are sorted by decreasing count.
+    ///
     /// The count is the number of records containing this facet value in
     /// the results of the query.
     Count,
+    /// Facets values are sorted by decreasing count.
+    ///
+    /// The engine will use sampling to determine the facet values to include in the count which is
+    /// fast but may skip important values. The count is the number of records containing this facet
+    /// value in the results of the query.
+    SampledCount,
 }
 
 impl From<FacetValuesSort> for OrderBy {
@@ -987,86 +1264,217 @@ impl From<FacetValuesSort> for OrderBy {
         match val {
             FacetValuesSort::Alpha => OrderBy::Lexicographic,
             FacetValuesSort::Count => OrderBy::Count,
+            FacetValuesSort::SampledCount => OrderBy::SampledCount,
         }
     }
 }
 
-/// A single search result hit
+/// A single search result hit.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
 pub struct SearchHit {
-    /// The document data
+    /// Document fields as stored in the index.
+    ///
+    /// According to `attributesToRetrieve`.
     #[serde(flatten)]
     #[schema(additional_properties, inline, value_type = HashMap<String, Value>)]
     pub document: Document,
-    /// The formatted document with highlighted and cropped attributes
+
+    /// Extra document fields for internal use.
+    ///
+    /// They are never de/serialized and must be manually
+    /// mounted to/unmounted from `_federation` in a federated context.
+    ///
+    /// - Unmounting: See `SearchByIndex::execute`
+    /// - Mounting: See `MergedSearchHit::remote`
+    #[serde(default, skip)]
+    #[schema(ignore)]
+    pub extra_document: Document,
+
+    /// Document with highlighted and cropped attributes.
+    ///
+    /// Present when `attributesToHighlight` or `attributesToCrop` was set.
     #[serde(default, rename = "_formatted", skip_serializing_if = "Document::is_empty")]
     #[schema(additional_properties, value_type = HashMap<String, Value>)]
     pub formatted: Document,
-    /// Location of matching terms in the document
+    /// Byte offsets (`start`, `length`) of each matched term per attribute.
+    ///
+    /// Present when `showMatchesPosition` was true.
     #[serde(default, rename = "_matchesPosition", skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<BTreeMap<String, Vec<MatchBounds>>>)]
     pub matches_position: Option<MatchesPosition>,
-    /// Global ranking score of the document
+    /// Global [ranking score](https://www.meilisearch.com/docs/learn/relevancy/ranking_score) from 0.0 to 1.0.
+    ///
+    /// Present when `showRankingScore` was true.
     #[serde(default, rename = "_rankingScore", skip_serializing_if = "Option::is_none")]
     pub ranking_score: Option<f64>,
-    /// Detailed breakdown of the ranking score
+    /// Per-rule score breakdown (words, typo, proximity, etc.).
+    ///
+    /// Present when `showRankingScoreDetails` was true.
     #[serde(default, rename = "_rankingScoreDetails", skip_serializing_if = "Option::is_none")]
     pub ranking_score_details: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
-/// Metadata about a search query
+pub trait VisitFacetValues {
+    fn facet_values<F>(&self, field_name: &str, mut visit: F)
+    where
+        F: FnMut(FacetValue),
+    {
+        permissive_json_pointer::visit_leaf_values(self.document(), field_name, &mut |value| {
+            for value in FacetValue::from_value(value) {
+                visit(value);
+            }
+        });
+        permissive_json_pointer::visit_leaf_values(
+            self.extra_document(),
+            field_name,
+            &mut |value| {
+                for value in FacetValue::from_value(value) {
+                    visit(value);
+                }
+            },
+        );
+    }
+
+    fn document(&self) -> &Document;
+    fn extra_document(&self) -> &Document;
+}
+
+impl VisitFacetValues for SearchHit {
+    fn document(&self) -> &Document {
+        &self.document
+    }
+
+    fn extra_document(&self) -> &Document {
+        &self.extra_document
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FacetValue {
+    Normalized(String),
+    Number(serde_json::Number),
+}
+
+impl FacetValue {
+    pub fn from_value(field: &Value) -> impl Iterator<Item = FacetValue> + '_ {
+        match field {
+            Value::Array(values) => {
+                either::Either::Left(values.iter().flat_map(Self::from_leaf_value))
+            }
+            value => either::Either::Right(Self::from_leaf_value(value).into_iter()),
+        }
+    }
+
+    fn from_leaf_value(field: &Value) -> Option<FacetValue> {
+        match field {
+            Value::Bool(b) => Some(FacetValue::Normalized(b.to_string())),
+            Value::Number(number) => Some(FacetValue::Number(number.clone())),
+            Value::String(s) => {
+                let normalized = milli::normalize_facet(s);
+                Some(FacetValue::Normalized(normalized))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn into_value(self) -> Value {
+        match self {
+            FacetValue::Normalized(s) => Value::String(s),
+            FacetValue::Number(number) => Value::Number(number),
+        }
+    }
+}
+
+/// Metadata about a search query (included when requested via header).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[schema(rename_all = "camelCase")]
 pub struct SearchMetadata {
-    /// Unique identifier for the query
+    /// Query string set for the query, if not already present in the response.
+    ///
+    /// Only set if:
+    ///
+    /// 1. the metadata corresponds to a query in a federated search request, **and**
+    /// 2. that federated search request query is not a placeholder search (empty or missing `q`)
+    ///
+    /// Never set for regular search and non-federated multi-search because
+    /// the query(ies) are already present in the response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// Unique identifier for the query.
     pub query_uid: Uuid,
-    /// Identifier of the queried index
+    /// UID of the index that was searched.
     pub index_uid: String,
-    /// Primary key of the queried index
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// [Primary key](https://www.meilisearch.com/docs/learn/getting_started/primary_key) of the index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_key: Option<String>,
-    /// Remote server that processed the query
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Remote that processed the query (federated search only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
+
+    /// Outcome of checking the conditions of the dynamic search rule passed in `inlineRule`.
+    ///
+    /// Only present in response if `inlineRule` was set in query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_rule_condition_outcomes: Option<ConditionOutcomes>,
 }
 
-/// Search response containing matching documents and metadata
+/// Search response containing matching documents and metadata.
 #[derive(Serialize, Clone, PartialEq, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[schema(rename_all = "camelCase")]
 pub struct SearchResult {
-    /// Results of the query
+    /// Matching documents.
+    ///
+    /// Each hit contains document fields and, when requested, `_formatted`, `_matchesPosition`, `_rankingScore`, `_rankingScoreDetails`, `_geoDistance`.
     pub hits: Vec<SearchHit>,
-    /// Query originating the response
+    /// Query string that produced this response.
     pub query: String,
-    /// Vector representation of the query
+    /// Query embedding used for the search.
+    ///
+    /// Present when vector or hybrid search was used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query_vector: Option<Vec<f32>>,
-    /// Processing time of the query in milliseconds
+    /// Time taken to process the query, in milliseconds.
     pub processing_time_ms: u128,
-    /// Pagination information for the search results
+    /// Pagination info.
+    ///
+    /// Either offset/limit with `estimatedTotalHits`, or page/hitsPerPage with `totalHits` and `totalPages`.
     #[serde(flatten)]
     pub hits_info: HitsInfo,
-    /// Distribution of the given facets
+    /// Count of matching documents per facet value for each requested facet.
+    ///
+    /// Present when `facets` was set.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<BTreeMap<String, Value>>)]
     pub facet_distribution: Option<BTreeMap<String, IndexMap<String, u64>>>,
-    /// The numeric min and max values per facet
+    /// Minimum and maximum numeric values per facet.
+    ///
+    /// Present for numeric facets when `facets` was set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub facet_stats: Option<BTreeMap<String, FacetStats>>,
-    /// A UUID v7 identifying the search request
+    /// UUID v7 identifying this search request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_uid: Option<Uuid>,
-    /// Metadata about the search query
+    /// Query and index metadata.
+    ///
+    /// Present when requested via the `Meili-Include-Metadata` header.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<SearchMetadata>,
+    /// Timing breakdown per processing step.
+    ///
+    /// Present when `showPerformanceDetails` was true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Value>)]
+    pub performance_details: Option<IndexMap<String, String>>,
 
+    /// Errors from remote shards. Federated search only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_errors: Option<BTreeMap<String, ResponseError>>,
 
-    /// Exhaustive number of semantic search matches (only present in
-    /// AI-powered searches)
+    /// Exhaustive number of semantic search matches.
+    ///
+    /// AI-powered (hybrid/semantic) searches only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub semantic_hit_count: Option<u32>,
 
@@ -1093,6 +1501,7 @@ impl fmt::Debug for SearchResult {
             degraded,
             used_negative_operator,
             remote_errors,
+            performance_details: _, // not part of the debug output because it's an Option and is always displayed in a dedicated log.
         } = self;
 
         let mut debug = f.debug_struct("SearchResult");
@@ -1146,6 +1555,10 @@ pub struct SimilarResult {
     /// Pagination information
     #[serde(flatten)]
     pub hits_info: HitsInfo,
+    /// Performance details of the query
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Value>)]
+    pub performance_details: Option<IndexMap<String, String>>,
 }
 
 /// Search result with index identifier for multi-search responses
@@ -1160,77 +1573,137 @@ pub struct SearchResultWithIndex {
     pub result: SearchResult,
 }
 
-/// Pagination information for search results
+/// Pagination information for search results.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, ToSchema)]
 #[serde(untagged)]
 pub enum HitsInfo {
-    /// Finite pagination with exact counts
+    /// Page-based pagination with exact totals.
+    ///
+    /// Used when `page` or `hitsPerPage` was set in the request.
     #[serde(rename_all = "camelCase")]
     #[schema(rename_all = "camelCase")]
     Pagination {
-        /// Number of results on each page
+        /// Number of results per page.
         hits_per_page: usize,
-        /// Current search results page
+        /// Current page index (1-based).
         page: usize,
-        /// Exhaustive total number of search result pages
+        /// Exhaustive total number of result pages.
         total_pages: usize,
-        /// Exhaustive total number of matches
+        /// Exhaustive total number of matching documents.
         total_hits: usize,
     },
-    /// Offset-based pagination with estimated counts
+    /// Offset-based pagination with estimated total.
+    ///
+    /// Used when only `offset` and `limit` were set.
     #[serde(rename_all = "camelCase")]
     #[schema(rename_all = "camelCase")]
     OffsetLimit {
-        /// Number of documents to take
+        /// Maximum number of documents returned.
         limit: usize,
-        /// Number of documents skipped
+        /// Number of documents skipped.
         offset: usize,
-        /// Estimated total number of matches
+        /// Estimated total number of matches (not exhaustive).
+        ///
+        /// Prioritizes relevancy and performance.
         estimated_total_hits: usize,
     },
 }
 
-/// The numeric min and max values for a facet
+/// Minimum and maximum numeric values for a facet.
+///
+/// Present when the facet attribute has numeric values among matching documents.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, ToSchema)]
 pub struct FacetStats {
-    /// Minimum value of the numeric facet
+    /// Lowest numeric value for this facet among matching documents.
     pub min: f64,
-    /// Maximum value of the numeric facet
+    /// Highest numeric value for this facet among matching documents.
     pub max: f64,
 }
 
-#[derive(Serialize, Debug, Clone, PartialEq)]
+/// Schema representation of a facet value hit (for OpenAPI documentation only).
+#[derive(ToSchema)]
+#[schema(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct FacetValueHitSchema {
+    /// The facet value that matched the query.
+    pub value: String,
+    /// Number of documents with this facet value among the search results.
+    pub count: u64,
+}
+
+/// Result of a facet search operation.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, ToSchema)]
 #[serde(rename_all = "camelCase")]
+#[schema(rename_all = "camelCase")]
 pub struct FacetSearchResult {
+    /// Array of matching facet values with their document counts, sorted lexicographically
+    /// in ascending order (or by count if `sortFacetValuesBy` is set to `"count"`).
+    #[schema(value_type = Vec<FacetValueHitSchema>)]
     pub facet_hits: Vec<FacetValueHit>,
+    /// The original `facetQuery` from the request. `null` if no query was provided.
     pub facet_query: Option<String>,
+    /// Time in milliseconds Meilisearch took to process the request.
     pub processing_time_ms: u128,
+    /// Errors from remote shards. Only present in federated search when some remotes failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_errors: Option<BTreeMap<String, ResponseError>>,
 }
 
 /// Incorporate search rules in search query
 pub fn add_search_rules(filter: &mut Option<Value>, rules: IndexSearchRules) {
-    *filter = match (filter.take(), rules.filter) {
-        (None, rules_filter) => rules_filter,
-        (filter, None) => filter,
-        (Some(filter), Some(rules_filter)) => {
-            let filter = match filter {
+    *filter = fuse_filters(filter.take(), rules.filter);
+}
+
+pub fn fuse_filters(left: Option<Value>, right: Option<Value>) -> Option<Value> {
+    match (left, right) {
+        (None, right) => right,
+        (left, None) => left,
+        (Some(left), Some(right)) => {
+            let left = match left {
                 Value::Array(filter) => filter,
                 filter => vec![filter],
             };
-            let rules_filter = match rules_filter {
+            let right = match right {
                 Value::Array(rules_filter) => rules_filter,
                 rules_filter => vec![rules_filter],
             };
 
-            Some(Value::Array([filter, rules_filter].concat()))
+            Some(Value::Array([left, right].concat()))
         }
     }
 }
 
+pub fn intersect_index_filters(
+    left: Option<IndexFilter>,
+    right: Option<IndexFilter>,
+) -> Option<IndexFilter> {
+    match (left, right) {
+        (None, right) => right,
+        (left, None) => left,
+        (Some(left), Some(right)) => Some(left & right),
+    }
+}
+
+pub fn union_index_filters(
+    left: Option<IndexFilter>,
+    right: Option<IndexFilter>,
+) -> Option<IndexFilter> {
+    match (left, right) {
+        (None, right) => right,
+        (left, None) => left,
+        (Some(left), Some(right)) => Some(left | right),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_search<'t>(
     index: &'t Index,
     rtxn: &'t RoTxn,
+    fields_ids_map: &'t FieldsIdsMap,
+    index_uid: &'t str,
+    before_search: time::OffsetDateTime,
     query: &'t SearchQuery,
+    filter: Option<IndexFilter>,
     search_kind: &SearchKind,
     deadline: Deadline,
     features: RoFeatures,
@@ -1239,8 +1712,8 @@ pub fn prepare_search<'t>(
     if query.media.is_some() {
         features.check_multimodal("passing `media` in a search query")?;
     }
-    let mut search = index.search(rtxn, progress);
-    search.deadline(deadline);
+    let mut search = index.search(rtxn, index_uid, fields_ids_map, before_search, progress);
+    search.deadline(deadline.clone());
     if let Some(ranking_score_threshold) = query.ranking_score_threshold {
         search.ranking_score_threshold(ranking_score_threshold.0);
     }
@@ -1259,11 +1732,9 @@ pub fn prepare_search<'t>(
             let vector = match query.vector.clone() {
                 Some(vector) => vector,
                 None => {
-                    let _step = progress.update_progress_scoped(SearchStep::Embed);
+                    let _step = progress.update_progress_scoped(RetrieveIndexDataStep::EmbedQuery);
                     let span = tracing::trace_span!(target: "search::vector", "embed_one");
                     let _entered = span.enter();
-
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
 
                     let q = query.q.as_deref();
                     let media = query.media.as_ref();
@@ -1274,7 +1745,7 @@ pub fn prepare_search<'t>(
                     };
 
                     embedder
-                        .embed_search(search_query, Some(deadline))
+                        .embed_search(search_query, deadline.to_instant())
                         .map_err(milli::vector::Error::from)
                         .map_err(milli::Error::from)?
                 }
@@ -1348,17 +1819,13 @@ pub fn prepare_search<'t>(
     search.offset(offset);
     search.limit(limit);
 
-    if let Some(ref filter) = query.filter {
-        if let Some(facets) = parse_filter(filter, Code::InvalidSearchFilter, features)? {
-            search.filter(facets);
-        }
-    }
+    search.filter(filter);
 
     if let Some(ref sort) = query.sort {
         let sort = match sort.iter().map(|s| AscDesc::from_str(s)).collect() {
             Ok(sorts) => sorts,
             Err(asc_desc_error) => {
-                return Err(SortError::from(asc_desc_error).into_search_error().into())
+                return Err(SortError::from(asc_desc_error).into_search_error().into());
             }
         };
 
@@ -1384,25 +1851,72 @@ pub struct SearchParams {
 
 pub fn perform_search(
     params: SearchParams,
+    index_scheduler: &IndexScheduler,
     index: &Index,
     progress: &Progress,
+    auth_filter: &AuthFilter,
 ) -> Result<(SearchResult, Deadline), ResponseError> {
     let SearchParams {
         index_uid,
-        query,
+        mut query,
         search_kind,
         retrieve_vectors,
         features,
         request_uid,
         include_metadata,
     } = params;
-    let before_search = Instant::now();
+    let before_search = time::OffsetDateTime::now_utc();
     let index_uid_for_metadata = index_uid.clone();
     let rtxn = index.read_txn()?;
     let deadline = index.search_deadline(&rtxn)?;
 
-    let (search, is_finite_pagination, max_total_hits, offset) =
-        prepare_search(index, &rtxn, &query, &search_kind, deadline.clone(), features, progress)?;
+    let fields_ids_map = {
+        let _step = progress.update_progress_scoped(RetrieveIndexDataStep::LoadFieldIdsMap);
+        index.fields_ids_map(&rtxn)?
+    };
+    let filter = query
+        .filter
+        .take()
+        .and_then(|filter| {
+            parse_local_index_filter(&filter, Some(&index_uid), features, Code::InvalidSearchFilter)
+                .transpose()
+        })
+        .transpose()?;
+
+    let rule_preview = query
+        .inline_rule
+        .take()
+        .map(|inline_rule| inline_rule.into_preview(features))
+        .transpose()?;
+
+    let (mut search, is_finite_pagination, max_total_hits, offset) = prepare_search(
+        index,
+        &rtxn,
+        &fields_ids_map,
+        &index_uid,
+        before_search,
+        &query,
+        filter,
+        &search_kind,
+        deadline.clone(),
+        features,
+        progress,
+    )?;
+
+    let dsrs = index_scheduler
+        .dynamic_search_rules(params.features, "")
+        // ignore error: having the feature disabled is actually allowed in search
+        .ok()
+        .and_then(|dsrs| dsrs.milli_dsrs().transpose())
+        .transpose()?;
+
+    if dsrs.is_some() || rule_preview.is_some() {
+        search.dynamic_search_rules(
+            dsrs.as_ref(),
+            index_scheduler.dsr_fuel(),
+            rule_preview.as_ref(),
+        );
+    }
 
     let (
         milli::SearchResult {
@@ -1413,18 +1927,21 @@ pub fn perform_search(
             degraded,
             used_negative_operator,
             query_vector,
+            inline_rule_condition_outcomes,
         },
         semantic_hit_count,
-    ) = search_from_kind(index_uid.clone(), search_kind, search)?;
+    ) = search_from_kind(search_kind, search)?;
 
     let metadata = if include_metadata {
         let query_uid = Uuid::now_v7();
         let primary_key = index.primary_key(&rtxn)?.map(|pk| pk.to_string());
         Some(SearchMetadata {
+            query: None,
             query_uid,
             index_uid: index_uid_for_metadata,
             primary_key,
             remote: None, // Local searches don't have a remote
+            inline_rule_condition_outcomes,
         })
     } else {
         None
@@ -1432,41 +1949,41 @@ pub fn perform_search(
 
     let SearchQuery {
         q,
+        offset: _,
         limit,
         page,
         hits_per_page,
         attributes_to_retrieve,
         attributes_to_crop,
         crop_length,
+        crop_marker,
         attributes_to_highlight,
-        show_matches_position,
-        show_ranking_score,
-        show_ranking_score_details,
-        sort,
-        facets,
         highlight_pre_tag,
         highlight_post_tag,
-        crop_marker,
-        locales,
-        // already used in callers
-        use_network: _,
-        // use the enum passed as parameter
-        retrieve_vectors: _,
-        // already used in prepare_search
-        vector: _,
-        media: _,
-        hybrid: _,
-        offset: _,
-        ranking_score_threshold: _,
+        show_matches_position,
+        filter: _,
+        sort,
+        distinct: _,
+        facets,
         matching_strategy: _,
         attributes_to_search_on: _,
-        filter: _,
-        distinct: _,
+        ranking_score_threshold: _,
+        locales,
+        hybrid: _,
+        vector: _,
+        retrieve_vectors: _,
+        media: _,
         personalize: _,
+        use_network: _,
+        show_ranking_score,
+        show_ranking_score_details,
+        show_performance_details: _,
+        inline_rule: _,
     } = query;
 
     let format = AttributesFormat {
         attributes_to_retrieve,
+        extra_attributes_to_retrieve: Default::default(),
         retrieve_vectors,
         attributes_to_highlight,
         attributes_to_crop,
@@ -1481,14 +1998,21 @@ pub fn perform_search(
         locales: locales.map(|l| l.iter().copied().map(Into::into).collect()),
     };
 
-    let documents = make_hits(
+    let mut documents = make_hits(
         index,
         &rtxn,
+        &fields_ids_map,
         format,
         matching_words,
         documents_ids.iter().copied().zip(document_scores.iter()),
         progress,
     )?;
+
+    // Document join: hydrate documents based on the foreign keys
+    if features.runtime_features().foreign_keys {
+        let foreign_keys = index.foreign_keys(&rtxn)?;
+        hydrate_documents(&mut documents, &foreign_keys, index_scheduler, auth_filter)?;
+    }
 
     let number_of_hits = min(candidates.len() as usize, max_total_hits);
     let hits_info = if is_finite_pagination {
@@ -1510,18 +2034,25 @@ pub fn perform_search(
 
     let (facet_distribution, facet_stats) = facets
         .map(move |facets| {
-            let _step = progress.update_progress_scoped(SearchStep::FacetDistribution);
-            compute_facet_distribution_stats(&facets, index, &rtxn, candidates, Route::Search)
+            compute_facet_distribution_stats(
+                &facets,
+                index,
+                &rtxn,
+                &fields_ids_map,
+                candidates,
+                progress,
+            )
         })
         .transpose()?
         .map(|ComputedFacets { distribution, stats }| (distribution, stats))
         .unzip();
+
     let result = SearchResult {
         hits: documents,
         hits_info,
         query: q.unwrap_or_default(),
         query_vector,
-        processing_time_ms: before_search.elapsed().as_millis(),
+        processing_time_ms: elapsed(before_search).as_millis(),
         facet_distribution,
         facet_stats,
         degraded,
@@ -1530,6 +2061,7 @@ pub fn perform_search(
         request_uid: Some(request_uid),
         metadata,
         remote_errors: None,
+        performance_details: None,
     };
     Ok((result, deadline))
 }
@@ -1544,20 +2076,74 @@ pub struct ComputedFacets {
     pub stats: BTreeMap<String, FacetStats>,
 }
 
+impl ComputedFacets {
+    pub fn remove_hits(&mut self, hits: &[SearchHit]) {
+        if hits.is_empty() {
+            return;
+        }
+        for (field_name, distribution) in &mut self.distribution {
+            let normalized_to_original: BTreeMap<_, _> = distribution
+                .keys()
+                .enumerate()
+                .filter_map(|(index, facet_value)| {
+                    let normalized = milli::normalize_facet(facet_value);
+                    if normalized == facet_value.as_str() {
+                        None
+                    } else {
+                        Some((normalized, index))
+                    }
+                })
+                .collect();
+
+            let mut must_remove = false;
+
+            for hit in hits {
+                hit.facet_values(field_name, |value| {
+                    let count = match value {
+                        FacetValue::Normalized(s) => {
+                            if let Some(original) = normalized_to_original.get(&s) {
+                                distribution.get_index_mut(*original).map(|(_, v)| v)
+                            } else {
+                                distribution.get_mut(&s)
+                            }
+                        }
+                        FacetValue::Number(number) => distribution.get_mut(&number.to_string()),
+                    };
+
+                    let Some(count) = count else {
+                        return;
+                    };
+
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        must_remove = true;
+                    }
+                });
+            }
+
+            if must_remove {
+                distribution.retain(|_, v| *v != 0);
+            }
+        }
+    }
+}
+
 pub enum Route {
     Search,
     MultiSearch,
     Similar,
 }
 
-fn compute_facet_distribution_stats<S: AsRef<str>>(
-    facets: &[S],
+fn compute_facet_distribution_stats(
+    facet_patterns: &AttributePatterns,
     index: &Index,
     rtxn: &RoTxn,
+    fields_ids_map: &FieldsIdsMap,
     candidates: roaring::RoaringBitmap,
-    route: Route,
+    progress: &Progress,
 ) -> Result<ComputedFacets, ResponseError> {
-    let mut facet_distribution = index.facets_distribution(rtxn);
+    let _step = progress.update_progress_scoped(RetrieveIndexDataStep::FacetDistribution);
+    let mut facet_distribution = index.facets_distribution(rtxn, fields_ids_map);
 
     let max_values_by_facet = index
         .max_values_per_facet(rtxn)
@@ -1568,60 +2154,117 @@ fn compute_facet_distribution_stats<S: AsRef<str>>(
     facet_distribution.max_values_per_facet(max_values_by_facet);
 
     let sort_facet_values_by = index.sort_facet_values_by(rtxn).map_err(milli::Error::from)?;
+    let filter_rules = index.filterable_attributes_rules(rtxn)?;
 
-    // add specific facet if there is no placeholder
-    if facets.iter().all(|f| f.as_ref() != "*") {
-        let fields: Vec<_> =
-            facets.iter().map(|n| (n, sort_facet_values_by.get(n.as_ref()))).collect();
-        facet_distribution.facets(fields);
+    let fetch_valid_patterns = || {
+        filtered_matching_patterns(&filter_rules, &|features| features.is_filterable())
+            .into_iter()
+            .map(String::from)
+            .collect()
+    };
+
+    'facet: for facet_pattern in &facet_patterns.patterns {
+        for (rule_id, rule) in filter_rules.iter().enumerate() {
+            if rule.features().is_filterable() {
+                // field is superset or subset of any filterable
+                if rule.intersect_patterns(facet_pattern) {
+                    // valid facet, check the next one
+                    continue 'facet;
+                }
+            // field is subset of any filterable but current setting doesn't allow filterable
+            } else if rule.match_str(facet_pattern) == PatternMatch::Match {
+                return Err(Error::UserError(UserError::InvalidFacetsDistribution {
+                    invalid_facet_pattern: facet_pattern.clone(),
+                    valid_patterns: fetch_valid_patterns(),
+                    // We found the rule matching our facet pattern but it's not filterable
+                    matching_rule_index: Some(rule_id),
+                })
+                .into());
+            }
+        }
+
+        return Err(Error::UserError(UserError::InvalidFacetsDistribution {
+            invalid_facet_pattern: facet_pattern.clone(),
+            valid_patterns: fetch_valid_patterns(),
+            // Not a single pattern matched our facet pattern
+            matching_rule_index: None,
+        })
+        .into());
     }
+
+    let metadata_builder = MetadataBuilder::from_index(index, rtxn)?;
+    let fields = fields_ids_map.iter().filter_map(|(_fid, fname)| {
+        if facet_patterns.match_str(fname) != PatternMatch::Match {
+            return None;
+        }
+
+        let (_, Some((_, rule))) = metadata_builder.filterable_rule_with_index(fname) else {
+            return None;
+        };
+
+        if !rule.features().is_filterable() {
+            return None;
+        }
+
+        Some((fname, sort_facet_values_by.get(fname)))
+    });
+
+    facet_distribution.facets(fields);
 
     let distribution = facet_distribution
         .candidates(candidates)
         .default_order_by(sort_facet_values_by.get("*"))
-        .execute()
-        .map_err(|error| match (error, route) {
-            (
-                error @ milli::Error::UserError(milli::UserError::InvalidFacetsDistribution {
-                    ..
-                }),
-                Route::MultiSearch,
-            ) => ResponseError::from_msg(error.to_string(), Code::InvalidMultiSearchFacets),
-            (error, _) => error.into(),
-        })?;
+        .execute(progress)?;
+    let _step = progress.update_progress_scoped(FacetDistributionStep::ComputeFacetStats);
     let stats = facet_distribution.compute_stats()?;
     let stats = stats.into_iter().map(|(k, (min, max))| (k, FacetStats { min, max })).collect();
+
     Ok(ComputedFacets { distribution, stats })
 }
 
 pub fn search_from_kind(
-    index_uid: String,
     search_kind: SearchKind,
     search: milli::Search<'_>,
 ) -> Result<(milli::SearchResult, Option<u32>), MeilisearchHttpError> {
+    let from_milli =
+        |err| MeilisearchHttpError::from_milli(err, Some(search.index_uid().to_string()));
+
     let (milli_result, semantic_hit_count) = match &search_kind {
         SearchKind::KeywordOnly => {
-            let results = search
-                .execute()
-                .map_err(|e| MeilisearchHttpError::from_milli(e, Some(index_uid.to_string())))?;
+            let results = search.execute().map_err(from_milli)?;
             (results, None)
         }
         SearchKind::SemanticOnly { .. } => {
-            let results = search
-                .execute()
-                .map_err(|e| MeilisearchHttpError::from_milli(e, Some(index_uid.to_string())))?;
+            let results = search.execute().map_err(from_milli)?;
             let semantic_hit_count = results.document_scores.len() as u32;
             (results, Some(semantic_hit_count))
         }
-        SearchKind::Hybrid { semantic_ratio, .. } => search
-            .execute_hybrid(*semantic_ratio)
-            .map_err(|e| MeilisearchHttpError::from_milli(e, Some(index_uid)))?,
+        SearchKind::Hybrid { semantic_ratio, .. } => {
+            search.execute_hybrid(*semantic_ratio).map_err(from_milli)?
+        }
     };
     Ok((milli_result, semantic_hit_count))
 }
 
 struct AttributesFormat {
+    /// Subset of the index's `displayedAttributes`.
+    ///
+    /// - If `None`, all `displayedAttributes` will be returned.
+    /// - Fields in `attributes_to_retrieve` that are not in `displayedAttributes` will not be retrieved.
     attributes_to_retrieve: Option<BTreeSet<String>>,
+
+    /// Extra set of fields that will be stored in `extra_attributes` when making hits.
+    ///
+    /// This allows recovering fields that should not be shown to the end-user but that Meilisearch needs for e.g. distinct in
+    /// federated contexts.
+    ///
+    /// - If empty, `hit.extra_attributes` will not be populated.
+    /// - Fields in `extra_attributes_to_retrieve` will be retrieved in `hit.extra_attributes` **even** if missing in `displayedAttributes`.
+    /// - Fields in `attributes_to_retrieve` that are in `displayedAttributes` will **not** be collected in `extra_attributes`.
+    /// - `_vectors` cannot be retrieved in this way.
+    ///
+    /// Due to these properties, it is possible to populate `extra_attributes_to_retrieve` without checking the `displayedAttributes`.
+    extra_attributes_to_retrieve: BTreeSet<String>,
     retrieve_vectors: RetrieveVectors,
     attributes_to_highlight: Option<HashSet<String>>,
     attributes_to_crop: Option<Vec<String>>,
@@ -1640,14 +2283,12 @@ struct AttributesFormat {
 pub enum RetrieveVectors {
     /// Remove the `_vectors` field
     ///
-    /// this is the behavior when the vectorStore feature is enabled, and
-    /// `retrieveVectors` is `false`
+    /// this is the behavior when the `retrieveVectors` is `false`
     Hide,
     /// Retrieve vectors from the DB and merge them into the `_vectors`
     /// field
     ///
-    /// this is the behavior when the vectorStore feature is enabled, and
-    /// `retrieveVectors` is `true`
+    /// this is the behavior when the `retrieveVectors` is `true`
     Retrieve,
 }
 
@@ -1664,11 +2305,10 @@ impl RetrieveVectors {
 struct HitMaker<'a> {
     index: &'a Index,
     rtxn: &'a RoTxn<'a>,
-    fields_ids_map: FieldsIdsMap,
+    fields_ids_map: &'a FieldsIdsMap,
     displayed_ids: BTreeSet<FieldId>,
-    vectors_fid: Option<FieldId>,
     retrieve_vectors: RetrieveVectors,
-    to_retrieve_ids: BTreeSet<FieldId>,
+    extra_ids: Vec<String>,
     formatter_builder: MatcherBuilder<'a>,
     formatted_options: BTreeMap<FieldId, FormatOptions>,
     show_ranking_score: bool,
@@ -1676,14 +2316,18 @@ struct HitMaker<'a> {
     sort: Option<Vec<String>>,
     show_matches_position: bool,
     locales: Option<Vec<Language>>,
+    attribute_state: AttributeState,
+    localized_attributes: Vec<LocalizedAttributesRule>,
+    attributes_to_retrieve: Vec<&'a str>,
 }
 
 impl<'a> HitMaker<'a> {
     pub fn tokenizer<'b>(
         dictionary: Option<&'b [&'b str]>,
         separators: Option<&'b [&'b str]>,
+        stop_words: Option<&'b fst::Set<&'b [u8]>>,
     ) -> milli::tokenizer::Tokenizer<'b> {
-        let mut tokenizer_builder = TokenizerBuilder::default();
+        let mut tokenizer_builder = TokenizerBuilder::<&[u8]>::new();
         tokenizer_builder.create_char_map(true);
 
         if let Some(separators) = separators {
@@ -1692,6 +2336,10 @@ impl<'a> HitMaker<'a> {
 
         if let Some(dictionary) = dictionary {
             tokenizer_builder.words_dict(dictionary);
+        }
+
+        if let Some(stop_words) = stop_words {
+            tokenizer_builder.stop_words(stop_words);
         }
 
         tokenizer_builder.into_tokenizer()
@@ -1709,6 +2357,7 @@ impl<'a> HitMaker<'a> {
     pub fn new(
         index: &'a Index,
         rtxn: &'a RoTxn<'a>,
+        fields_ids_map: &'a FieldsIdsMap,
         format: AttributesFormat,
         mut formatter_builder: MatcherBuilder<'a>,
     ) -> milli::Result<Self> {
@@ -1716,9 +2365,8 @@ impl<'a> HitMaker<'a> {
         formatter_builder.highlight_prefix(format.highlight_pre_tag);
         formatter_builder.highlight_suffix(format.highlight_post_tag);
 
-        let fields_ids_map = index.fields_ids_map(rtxn)?;
         let displayed_ids = index
-            .displayed_fields_ids(rtxn)?
+            .displayed_fields_ids(rtxn, fields_ids_map)?
             .map(|fields| fields.into_iter().collect::<BTreeSet<_>>());
 
         let vectors_fid = fields_ids_map.id(milli::constants::RESERVED_VECTORS_FIELD_NAME);
@@ -1769,7 +2417,23 @@ impl<'a> HitMaker<'a> {
             .map(fids)
             .unwrap_or_else(|| displayed_ids.clone())
             .intersection(&displayed_ids)
-            .cloned()
+            .copied()
+            .collect();
+
+        let fids_no_wildcard = |attrs: &BTreeSet<String>| {
+            let mut ids = BTreeSet::new();
+            for attr in attrs {
+                if let Some(id) = fields_ids_map.id(attr) {
+                    ids.insert(id);
+                }
+            }
+            ids
+        };
+
+        let extra_ids: Vec<_> = fids_no_wildcard(&format.extra_attributes_to_retrieve)
+            .difference(&to_retrieve_ids)
+            .copied()
+            .filter_map(|fid| fields_ids_map.name(fid).map(|field| field.to_owned()))
             .collect();
 
         let attr_to_highlight = format.attributes_to_highlight.unwrap_or_default();
@@ -1779,18 +2443,40 @@ impl<'a> HitMaker<'a> {
             &attr_to_crop,
             format.crop_length,
             &to_retrieve_ids,
-            &fields_ids_map,
+            fields_ids_map,
             &displayed_ids,
         );
 
+        let attribute_state = AttributeState::from_criteria(index.criteria(rtxn)?);
+
+        let localized_attributes = index.localized_attributes_rules(rtxn)?.unwrap_or_default();
+
+        let add_vectors_fid =
+            vectors_fid.filter(|_fid| retrieve_vectors == RetrieveVectors::Retrieve);
+
+        // Select the attributes to retrieve
+        // Note that to_retrieve_ids is already an intersection with the displayed attributes
+        let attributes_to_retrieve = to_retrieve_ids
+            .iter()
+            // skip the vectors_fid if RetrieveVectors::Hide
+            .filter(|fid| match vectors_fid {
+                Some(vectors_fid) => {
+                    !(retrieve_vectors == RetrieveVectors::Hide && **fid == vectors_fid)
+                }
+                None => true,
+            })
+            // need to retrieve the existing `_vectors` field if the `RetrieveVectors::Retrieve`
+            .chain(add_vectors_fid.iter())
+            // Convert the field into their names
+            .map(|&fid| fields_ids_map.name(fid).expect("Missing field name"))
+            .collect();
         Ok(Self {
             index,
             rtxn,
             fields_ids_map,
             displayed_ids,
-            vectors_fid,
+            extra_ids,
             retrieve_vectors,
-            to_retrieve_ids,
             formatter_builder,
             formatted_options,
             show_ranking_score: format.show_ranking_score,
@@ -1798,42 +2484,25 @@ impl<'a> HitMaker<'a> {
             show_matches_position: format.show_matches_position,
             sort: format.sort,
             locales: format.locales,
+            attribute_state,
+            localized_attributes,
+            attributes_to_retrieve,
         })
     }
 
-    pub fn make_hit(
-        &self,
-        id: u32,
-        score: &[ScoreDetails],
-        progress: &Progress,
-    ) -> milli::Result<SearchHit> {
-        let _step = progress.update_progress_scoped(SearchStep::Format);
-        let (_, obkv) =
-            self.index.iter_documents(self.rtxn, std::iter::once(id))?.next().unwrap()?;
+    pub fn make_hit(&self, id: DocumentId, score: &[ScoreDetails]) -> milli::Result<SearchHit> {
+        let obkv = self.index.document(self.rtxn, id)?;
 
-        // First generate a document with all the displayed fields
-        let displayed_document = make_document(&self.displayed_ids, &self.fields_ids_map, obkv)?;
+        // Generate a document with all the attributes to retrieve
+        let mut document = make_document(obkv, self.fields_ids_map, &self.attributes_to_retrieve)?;
 
-        let add_vectors_fid =
-            self.vectors_fid.filter(|_fid| self.retrieve_vectors == RetrieveVectors::Retrieve);
-
-        // select the attributes to retrieve
-        let attributes_to_retrieve = self
-            .to_retrieve_ids
-            .iter()
-            // skip the vectors_fid if RetrieveVectors::Hide
-            .filter(|fid| match self.vectors_fid {
-                Some(vectors_fid) => {
-                    !(self.retrieve_vectors == RetrieveVectors::Hide && **fid == vectors_fid)
-                }
-                None => true,
-            })
-            // need to retrieve the existing `_vectors` field if the `RetrieveVectors::Retrieve`
-            .chain(add_vectors_fid.iter())
-            .map(|&fid| self.fields_ids_map.name(fid).expect("Missing field name"));
-
-        let mut document =
-            permissive_json_pointer::select_values(&displayed_document, attributes_to_retrieve);
+        let extra_document = self
+            .extra_ids
+            .is_empty()
+            .not()
+            .then(|| make_document(obkv, self.fields_ids_map, &self.extra_ids))
+            .transpose()?
+            .unwrap_or_default();
 
         if self.retrieve_vectors == RetrieveVectors::Retrieve {
             // Clippy is wrong
@@ -1855,19 +2524,33 @@ impl<'a> HitMaker<'a> {
             document.insert("_vectors".into(), vectors.into());
         }
 
-        let localized_attributes =
-            self.index.localized_attributes_rules(self.rtxn)?.unwrap_or_default();
+        // If you need to format fields, pay the cost create the document from the displayed fields
+        // TODO make the format field use the obkv and only format necessary fields
+        let (matches_position, formatted) = if !self.show_matches_position
+            && self.formatted_options.is_empty()
+        {
+            (None, Document::new())
+        } else {
+            let extract_field = |&fid| self.fields_ids_map.name(fid).expect("Missing field name");
+            let selectors: Vec<_> = if self.show_matches_position {
+                self.displayed_ids.iter().map(extract_field).collect()
+            } else {
+                self.formatted_options.keys().map(extract_field).collect()
+            };
 
-        let (matches_position, formatted) = format_fields(
-            &displayed_document,
-            &self.fields_ids_map,
-            &self.formatter_builder,
-            &self.formatted_options,
-            self.show_matches_position,
-            &self.displayed_ids,
-            self.locales.as_deref(),
-            &localized_attributes,
-        )?;
+            let document = make_document(obkv, self.fields_ids_map, &selectors)?;
+
+            format_fields(
+                document,
+                self.fields_ids_map,
+                &self.formatter_builder,
+                &self.formatted_options,
+                self.show_matches_position,
+                &self.displayed_ids,
+                self.locales.as_deref(),
+                &self.localized_attributes,
+            )?
+        };
 
         if let Some(sort) = self.sort.as_ref() {
             insert_geo_distance(sort, &mut document);
@@ -1875,11 +2558,13 @@ impl<'a> HitMaker<'a> {
 
         let ranking_score =
             self.show_ranking_score.then(|| ScoreDetails::global_score(score.iter()));
-        let ranking_score_details =
-            self.show_ranking_score_details.then(|| ScoreDetails::to_json_map(score.iter()));
+        let ranking_score_details = self
+            .show_ranking_score_details
+            .then(|| ScoreDetails::to_json_map(self.attribute_state, score.iter()));
 
         let hit = SearchHit {
             document,
+            extra_document,
             formatted,
             matches_position,
             ranking_score_details,
@@ -1893,11 +2578,13 @@ impl<'a> HitMaker<'a> {
 fn make_hits<'a>(
     index: &Index,
     rtxn: &RoTxn<'_>,
+    fields_ids_map: &FieldsIdsMap,
     format: AttributesFormat,
     matching_words: milli::MatchingWords,
     documents_ids_scores: impl Iterator<Item = (u32, &'a Vec<ScoreDetails>)> + 'a,
     progress: &Progress,
 ) -> milli::Result<Vec<SearchHit>> {
+    let _step = progress.update_progress_scoped(RetrieveIndexDataStep::Format);
     let mut documents = Vec::new();
 
     let dictionary = index.dictionary(rtxn)?;
@@ -1906,34 +2593,35 @@ fn make_hits<'a>(
     let separators = index.allowed_separators(rtxn)?;
     let separators: Option<Vec<_>> =
         separators.as_ref().map(|x| x.iter().map(String::as_str).collect());
+    let stop_words = index.stop_words(rtxn)?;
 
-    let tokenizer = HitMaker::tokenizer(dictionary.as_deref(), separators.as_deref());
+    let tokenizer =
+        HitMaker::tokenizer(dictionary.as_deref(), separators.as_deref(), stop_words.as_ref());
 
     let formatter_builder = HitMaker::formatter_builder(matching_words, tokenizer);
 
-    let hit_maker = HitMaker::new(index, rtxn, format, formatter_builder)?;
+    let hit_maker = HitMaker::new(index, rtxn, fields_ids_map, format, formatter_builder)?;
 
     for (id, score) in documents_ids_scores {
-        documents.push(hit_maker.make_hit(id, score, progress)?);
+        documents.push(hit_maker.make_hit(id, score)?);
     }
     Ok(documents)
 }
 
-pub fn perform_facet_search(
+#[allow(clippy::too_many_arguments)]
+pub fn perform_facet_search<'a>(
     index: &Index,
-    search_query: SearchQuery,
+    rtxn: &RoTxn,
+    fields_ids_map: &FieldsIdsMap,
+    search: milli::Search<'a>,
     facet_query: Option<String>,
     facet_name: String,
     search_kind: SearchKind,
-    features: RoFeatures,
     locales: Option<Vec<Language>>,
-) -> Result<FacetSearchResult, ResponseError> {
+) -> Result<(FacetSearchResult, OrderBy), ResponseError> {
     let before_search = Instant::now();
-    let progress = Progress::default();
-    let rtxn = index.read_txn()?;
-    let deadline = index.search_deadline(&rtxn)?;
 
-    if !index.facet_search(&rtxn)? {
+    if !index.facet_search(rtxn)? {
         return Err(ResponseError::from_msg(
             "The facet search is disabled for this index".to_string(),
             Code::FacetSearchDisabled,
@@ -1944,7 +2632,7 @@ pub fn perform_facet_search(
     // and the locales of the facet string.
     // If the facet string is not localized, we **ignore** the locales provided by the user because the facet data has no locale.
     // If the user does not provide locales, we use the locales of the facet string.
-    let localized_attributes = index.localized_attributes_rules(&rtxn)?.unwrap_or_default();
+    let localized_attributes = index.localized_attributes_rules(rtxn)?.unwrap_or_default();
     let localized_attributes_locales = localized_attributes
         .into_iter()
         .find(|attr| attr.match_str(&facet_name) == PatternMatch::Match);
@@ -1955,17 +2643,14 @@ pub fn perform_facet_search(
             .collect()
     });
 
-    let (search, _, _, _) =
-        prepare_search(index, &rtxn, &search_query, &search_kind, deadline, features, &progress)?;
-    let mut facet_search = SearchForFacetValues::new(
-        facet_name,
-        search,
-        matches!(search_kind, SearchKind::Hybrid { .. }),
-    );
+    let candidates =
+        search.execute_for_candidates(matches!(search_kind, SearchKind::Hybrid { .. }))?;
+
+    let mut facet_search = SearchForFacetValues::new(facet_name, index, rtxn, fields_ids_map);
     if let Some(facet_query) = &facet_query {
         facet_search.query(facet_query);
     }
-    if let Some(max_facets) = index.max_values_per_facet(&rtxn)? {
+    if let Some(max_facets) = index.max_values_per_facet(rtxn)? {
         facet_search.max_values(max_facets as usize);
     }
 
@@ -1973,39 +2658,65 @@ pub fn perform_facet_search(
         facet_search.locales(locales);
     }
 
-    Ok(FacetSearchResult {
-        facet_hits: facet_search.execute()?,
-        facet_query,
-        processing_time_ms: before_search.elapsed().as_millis(),
-    })
+    let (facet_hits, order) = facet_search.execute(&candidates)?;
+
+    Ok((
+        FacetSearchResult {
+            facet_hits,
+            facet_query,
+            remote_errors: None,
+            processing_time_ms: before_search.elapsed().as_millis(),
+        },
+        order,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn perform_similar(
-    index: &Index,
+    index_scheduler: &IndexScheduler,
+    index_uid: IndexUid,
     query: SimilarQuery,
-    embedder_name: String,
-    embedder: Arc<Embedder>,
-    quantized: bool,
-    retrieve_vectors: RetrieveVectors,
-    features: RoFeatures,
     progress: &Progress,
+    auth_filter: &AuthFilter,
+    search_rules: Option<IndexSearchRules>,
 ) -> Result<SimilarResult, ResponseError> {
     let before_search = Instant::now();
+    let features = index_scheduler.features();
+    let index = index_scheduler.user_index(&index_uid, auth_filter)?;
     let rtxn = index.read_txn()?;
+    let fields_ids_map = index.fields_ids_map(&rtxn)?;
 
     let SimilarQuery {
         id,
         offset,
         limit,
-        filter: _,
-        embedder: _,
+        filter,
+        embedder,
         attributes_to_retrieve,
-        retrieve_vectors: _,
+        retrieve_vectors,
         show_ranking_score,
         show_ranking_score_details,
+        show_performance_details,
         ranking_score_threshold,
     } = query;
+
+    let retrieve_vectors = RetrieveVectors::new(retrieve_vectors);
+
+    let (embedder_name, embedder, quantized) = SearchKind::embedder(
+        index_scheduler,
+        index_uid.to_string(),
+        &index,
+        &embedder,
+        None,
+        Route::Similar,
+    )?;
+
+    let docid_filter = search_rules.and_then(|search_rules| search_rules.filter);
+
+    let candidates_filter = filter;
+
+    let (docid_filter, candidates_filter) =
+        extract_filters(features, &index_uid, docid_filter, candidates_filter)?;
 
     let id: ExternalDocumentId = id.try_into().map_err(|error| {
         let msg = format!("Invalid value at `.id`: {error}");
@@ -2021,22 +2732,31 @@ pub fn perform_similar(
         ));
     };
 
+    let docid_universe =
+        filtered_universe(&index, &rtxn, &fields_ids_map, &docid_filter, None, progress)
+            .map_err(|err| MeilisearchHttpError::from_milli(err, Some(index_uid.to_string())))?;
+    if docid_universe.contains(internal_id).not() {
+        return Err(ResponseError::from_msg(
+            MeilisearchHttpError::DocumentNotFound(id.into_inner()).to_string(),
+            Code::NotFoundSimilarId,
+        ));
+    }
+
     let mut similar = milli::Similar::new(
         internal_id,
         offset,
         limit,
-        index,
+        &index,
         &rtxn,
+        &fields_ids_map,
         embedder_name,
         embedder,
         quantized,
         progress,
     );
 
-    if let Some(ref filter) = query.filter {
-        if let Some(facets) = parse_filter(filter, Code::InvalidSimilarFilter, features)? {
-            similar.filter(facets);
-        }
+    if let Some(filter) = candidates_filter {
+        similar.filter(filter);
     }
 
     if let Some(ranking_score_threshold) = ranking_score_threshold {
@@ -2051,6 +2771,7 @@ pub fn perform_similar(
         degraded: _,
         used_negative_operator: _,
         query_vector: _,
+        inline_rule_condition_outcomes: _,
     } = similar.execute().map_err(|err| match err {
         milli::Error::UserError(milli::UserError::InvalidFilter(_)) => {
             ResponseError::from_msg(err.to_string(), Code::InvalidSimilarFilter)
@@ -2060,6 +2781,7 @@ pub fn perform_similar(
 
     let format = AttributesFormat {
         attributes_to_retrieve,
+        extra_attributes_to_retrieve: Default::default(),
         retrieve_vectors,
         attributes_to_highlight: None,
         attributes_to_crop: None,
@@ -2075,8 +2797,9 @@ pub fn perform_similar(
     };
 
     let hits = make_hits(
-        index,
+        &index,
         &rtxn,
+        &fields_ids_map,
         format,
         Default::default(),
         documents_ids.iter().copied().zip(document_scores.iter()),
@@ -2092,13 +2815,38 @@ pub fn perform_similar(
     let number_of_hits = min(candidates.len() as usize, max_total_hits);
     let hits_info = HitsInfo::OffsetLimit { limit, offset, estimated_total_hits: number_of_hits };
 
+    let performance_details = show_performance_details.then(|| progress.accumulated_durations());
+
     let result = SimilarResult {
         hits,
         hits_info,
         id: id.into_inner(),
         processing_time_ms: before_search.elapsed().as_millis(),
+        performance_details,
     };
     Ok(result)
+}
+
+fn extract_filters(
+    features: RoFeatures,
+    index_uid: &IndexUid,
+    docid_filter: Option<Value>,
+    candidates_filter: Option<Value>,
+) -> Result<(Option<IndexFilter>, Option<IndexFilter>), ResponseError> {
+    let docid_filter = docid_filter
+        .and_then(|filter| {
+            parse_local_index_filter(&filter, Some(index_uid), features, Code::InvalidSimilarFilter)
+                .transpose()
+        })
+        .transpose()?;
+    let candidates_filter = candidates_filter
+        .and_then(|filter| {
+            parse_local_index_filter(&filter, Some(index_uid), features, Code::InvalidSimilarFilter)
+                .transpose()
+        })
+        .transpose()?;
+
+    Ok((docid_filter, candidates_filter))
 }
 
 pub fn insert_geo_distance(sorts: &[String], document: &mut Document) {
@@ -2230,33 +2978,9 @@ fn add_non_formatted_ids_to_formatted_options(
     }
 }
 
-fn make_document(
-    displayed_attributes: &BTreeSet<FieldId>,
-    field_ids_map: &FieldsIdsMap,
-    obkv: &obkv::KvReaderU16,
-) -> milli::Result<Document> {
-    let mut document = serde_json::Map::new();
-
-    // recreate the original json
-    for (key, value) in obkv.iter() {
-        let value = serde_json::from_slice(value).map_err(InternalError::SerdeJson)?;
-        let key = field_ids_map.name(key).expect("Missing field name").to_string();
-
-        document.insert(key, value);
-    }
-
-    // select the attributes to retrieve
-    let displayed_attributes = displayed_attributes
-        .iter()
-        .map(|&fid| field_ids_map.name(fid).expect("Missing field name"));
-
-    let document = permissive_json_pointer::select_values(&document, displayed_attributes);
-    Ok(document)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn format_fields(
-    document: &Document,
+    mut document: Document,
     field_ids_map: &FieldsIdsMap,
     builder: &MatcherBuilder<'_>,
     formatted_options: &BTreeMap<FieldId, FormatOptions>,
@@ -2266,7 +2990,6 @@ fn format_fields(
     localized_attributes: &[LocalizedAttributesRule],
 ) -> milli::Result<(Option<MatchesPosition>, Document)> {
     let mut matches_position = compute_matches.then(BTreeMap::new);
-    let mut document = document.clone();
 
     // reduce the formatted option list to the attributes that should be formatted,
     // instead of all the attributes to display.
@@ -2325,12 +3048,9 @@ fn format_fields(
         },
     );
 
-    let selectors = formatted_options
-        .keys()
-        // This unwrap must be safe since we got the ids from the fields_ids_map just
-        // before.
-        .map(|&fid| field_ids_map.name(fid).unwrap());
-    let document = permissive_json_pointer::select_values(&document, selectors);
+    // We remove the fields that were not selected by the formatted_options.
+    let selectors = formatted_options.keys().map(|&fid| field_ids_map.name(fid).unwrap());
+    let document = permissive_json_pointer::select_values(document, selectors);
 
     Ok((matches_position, document))
 }
@@ -2384,75 +3104,12 @@ fn format_value(
     }
 }
 
-pub(crate) fn parse_filter(
-    facets: &Value,
-    filter_parsing_error_code: Code,
-    features: RoFeatures,
-) -> Result<Option<Filter<'_>>, ResponseError> {
-    let filter = match facets {
-        Value::String(expr) => Filter::from_str(expr).map_err(|e| e.into()),
-        Value::Array(arr) => parse_filter_array(arr).map_err(|e| e.into()),
-        v => Err(MeilisearchHttpError::InvalidExpression(&["String", "Array"], v.clone()).into()),
-    };
-    let filter = filter.map_err(|err: ResponseError| {
-        ResponseError::from_msg(err.to_string(), filter_parsing_error_code)
-    })?;
-
-    if let Some(ref filter) = filter {
-        // If the contains operator is used while the contains filter feature is not enabled, errors out
-        if let Some((token, error)) =
-            filter.use_contains_operator().zip(features.check_contains_filter().err())
-        {
-            return Err(ResponseError::from_msg(
-                token.as_external_error(error).to_string(),
-                Code::FeatureNotEnabled,
-            ));
-        }
+pub fn elapsed(since: time::OffsetDateTime) -> std::time::Duration {
+    let now = time::OffsetDateTime::now_utc();
+    if now > since {
+        // unwrap: now > since
+        (now - since).try_into().unwrap()
+    } else {
+        std::time::Duration::ZERO
     }
-
-    if let Some(ref filter) = filter {
-        // If a vector filter is used while the multi modal feature is not enabled, errors out
-        if let Some((token, error)) =
-            filter.use_vector_filter().zip(features.check_multimodal("using a vector filter").err())
-        {
-            return Err(ResponseError::from_msg(
-                token.as_external_error(error).to_string(),
-                Code::FeatureNotEnabled,
-            ));
-        }
-    }
-
-    Ok(filter)
-}
-
-fn parse_filter_array(arr: &'_ [Value]) -> Result<Option<Filter<'_>>, MeilisearchHttpError> {
-    let mut ands = Vec::new();
-    for value in arr {
-        match value {
-            Value::String(s) => ands.push(Either::Right(s.as_str())),
-            Value::Array(arr) => {
-                let mut ors = Vec::new();
-                for value in arr {
-                    match value {
-                        Value::String(s) => ors.push(s.as_str()),
-                        v => {
-                            return Err(MeilisearchHttpError::InvalidExpression(
-                                &["String"],
-                                v.clone(),
-                            ))
-                        }
-                    }
-                }
-                ands.push(Either::Left(ors));
-            }
-            v => {
-                return Err(MeilisearchHttpError::InvalidExpression(
-                    &["String", "[String]"],
-                    v.clone(),
-                ))
-            }
-        }
-    }
-
-    Filter::from_array(ands).map_err(|e| MeilisearchHttpError::from_milli(e, None))
 }

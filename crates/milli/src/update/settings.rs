@@ -14,23 +14,26 @@ use super::chat::ChatSearchParams;
 use super::del_add::{DelAdd, DelAddOperation};
 use super::index_documents::{IndexDocumentsConfig, Transform};
 use super::{ChatSettings, IndexerConfig};
-use crate::attribute_patterns::PatternMatch;
-use crate::constants::{RESERVED_GEOJSON_FIELD_NAME, RESERVED_GEO_FIELD_NAME};
+use crate::attribute_patterns::{match_field_legacy, PatternMatch};
+use crate::constants::{
+    RESERVED_GEOJSON_FIELD_NAME, RESERVED_GEO_FIELD_NAME, RESERVED_GEO_LAT_FIELD_NAME,
+    RESERVED_GEO_LNG_FIELD_NAME,
+};
 use crate::criterion::Criterion;
 use crate::disabled_typos_terms::DisabledTyposTerms;
 use crate::error::UserError::{self, InvalidChatSettingsDocumentTemplateMaxBytes};
 use crate::fields_ids_map::metadata::{FieldIdMapWithMetadata, MetadataBuilder};
 use crate::filterable_attributes_rules::match_faceted_field;
 use crate::index::{
-    ChatConfig, PrefixSearch, SearchParameters, DEFAULT_MIN_WORD_LEN_ONE_TYPO,
+    AssociatedSynonyms, ChatConfig, PrefixSearch, SearchParameters, DEFAULT_MIN_WORD_LEN_ONE_TYPO,
     DEFAULT_MIN_WORD_LEN_TWO_TYPOS,
 };
 use crate::order_by_map::OrderByMap;
-use crate::progress::{EmbedderStats, Progress, VariableNameStep};
-use crate::prompt::{default_max_bytes, default_template_text, PromptData};
+use crate::progress::{EmbedderStats, Progress};
+use crate::prompt::{default_max_bytes, default_template_text, Prompt, PromptData};
 use crate::proximity::ProximityPrecision;
 use crate::update::index_documents::IndexDocumentsMethod;
-use crate::update::new::indexer::reindex;
+use crate::update::new::indexer::{reindex, update_index};
 use crate::update::new::steps::SettingsIndexerStep;
 use crate::update::{IndexDocuments, UpdateIndexingStep};
 use crate::vector::db::{FragmentConfigs, IndexEmbeddingConfig};
@@ -42,10 +45,10 @@ use crate::vector::settings::{
 };
 use crate::vector::{
     Embedder, EmbeddingConfig, RuntimeEmbedder, RuntimeEmbedders, RuntimeFragment,
-    VectorStoreBackend,
 };
 use crate::{
-    ChannelCongestion, FieldId, FilterableAttributesRule, Index, LocalizedAttributesRule, Result,
+    ChannelCongestion, FieldId, FilterableAttributesRule, ForeignKey, Index,
+    LocalizedAttributesRule, MustStopProcessing, Result, MAX_LMDB_KEY_LENGTH,
 };
 
 #[derive(Default, Debug, Clone, PartialEq, Eq, Copy)]
@@ -133,6 +136,23 @@ impl<T> Setting<T> {
         *self = new;
         true
     }
+
+    /// Maps a `Setting<T>` to `Setting<U>` by applying a function on the contained value (if `Set`) or returns
+    /// `Reset` (if `Reset`) or `NotSet` (if `NotSet`).
+    ///
+    /// # Warning
+    ///
+    /// Make sure that going from `Setting::<T>::Reset` to `Setting::<U>::Reset` makes sense
+    pub fn map<U, F>(self, f: F) -> Setting<U>
+    where
+        F: FnOnce(T) -> U,
+    {
+        match self {
+            Setting::Set(t) => Setting::Set(f(t)),
+            Setting::Reset => Setting::Reset,
+            Setting::NotSet => Setting::NotSet,
+        }
+    }
 }
 
 impl<T: Serialize> Serialize for Setting<T> {
@@ -171,6 +191,7 @@ pub struct Settings<'a, 't, 'i> {
     displayed_fields: Setting<Vec<String>>,
     filterable_fields: Setting<Vec<FilterableAttributesRule>>,
     sortable_fields: Setting<HashSet<String>>,
+    foreign_keys: Setting<Vec<ForeignKey>>,
     criteria: Setting<Vec<Criterion>>,
     stop_words: Setting<BTreeSet<String>>,
     non_separator_tokens: Setting<BTreeSet<String>>,
@@ -196,7 +217,6 @@ pub struct Settings<'a, 't, 'i> {
     prefix_search: Setting<PrefixSearch>,
     facet_search: Setting<bool>,
     chat: Setting<ChatSettings>,
-    vector_store: Setting<VectorStoreBackend>,
 }
 
 impl<'a, 't, 'i> Settings<'a, 't, 'i> {
@@ -212,6 +232,7 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
             displayed_fields: Setting::NotSet,
             filterable_fields: Setting::NotSet,
             sortable_fields: Setting::NotSet,
+            foreign_keys: Setting::NotSet,
             criteria: Setting::NotSet,
             stop_words: Setting::NotSet,
             non_separator_tokens: Setting::NotSet,
@@ -236,7 +257,6 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
             prefix_search: Setting::NotSet,
             facet_search: Setting::NotSet,
             chat: Setting::NotSet,
-            vector_store: Setting::NotSet,
             indexer_config,
         }
     }
@@ -271,6 +291,14 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
 
     pub fn reset_sortable_fields(&mut self) {
         self.sortable_fields = Setting::Reset;
+    }
+
+    pub fn set_foreign_keys(&mut self, keys: Vec<ForeignKey>) {
+        self.foreign_keys = Setting::Set(keys);
+    }
+
+    pub fn reset_foreign_keys(&mut self) {
+        self.foreign_keys = Setting::Reset;
     }
 
     pub fn reset_criteria(&mut self) {
@@ -475,29 +503,21 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
         self.chat = Setting::Reset;
     }
 
-    pub fn set_vector_store(&mut self, value: VectorStoreBackend) {
-        self.vector_store = Setting::Set(value);
-    }
-
-    pub fn reset_vector_store(&mut self) {
-        self.vector_store = Setting::Reset;
-    }
-
     #[tracing::instrument(
         level = "trace"
         skip(self, progress_callback, should_abort, settings_diff, embedder_stats),
         target = "indexing::documents"
     )]
-    fn reindex<FP, FA>(
+    fn reindex<FP>(
         &mut self,
         progress_callback: &FP,
-        should_abort: &FA,
+        should_abort: &MustStopProcessing,
         settings_diff: InnerIndexSettingsDiff,
+        embedder_ip_policy: &http_client::policy::IpPolicy,
         embedder_stats: &Arc<EmbedderStats>,
     ) -> Result<()>
     where
         FP: Fn(UpdateIndexingStep) + Sync,
-        FA: Fn() -> bool + Sync,
     {
         // if the settings are set before any document update, we don't need to do anything, and
         // will set the primary key during the first document addition.
@@ -510,6 +530,7 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
             self.index,
             self.indexer_config,
             IndexDocumentsMethod::ReplaceDocuments,
+            embedder_ip_policy,
             false,
         )?;
 
@@ -524,8 +545,9 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
             self.indexer_config,
             IndexDocumentsConfig::default(),
             &progress_callback,
-            &should_abort,
+            should_abort,
             embedder_stats,
+            embedder_ip_policy,
         )?;
 
         indexing_builder.execute_raw(output)?;
@@ -548,7 +570,7 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
         Ok(true)
     }
 
-    fn update_distinct_field(&mut self) -> Result<bool> {
+    fn update_distinct_attribute(&mut self) -> Result<bool> {
         match self.distinct_field {
             Setting::Set(ref attr) => {
                 self.index.put_distinct_field(self.wtxn, attr)?;
@@ -599,7 +621,7 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
 
                 // since we can't compare a BTreeSet with an FST we are going to convert the
                 // BTreeSet to an FST and then compare bytes per bytes the two FSTs.
-                let fst = fst::Set::from_iter(stop_words.into_iter())?;
+                let fst = fst::Set::from_iter(stop_words)?;
 
                 // Does the new FST differ from the previous one?
                 if current
@@ -692,22 +714,9 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
         Ok(changes)
     }
 
-    fn update_synonyms(&mut self) -> Result<bool> {
+    fn update_synonyms(&mut self) -> Result<()> {
         match self.synonyms {
             Setting::Set(ref user_synonyms) => {
-                fn normalize(tokenizer: &Tokenizer<'_>, text: &str) -> Vec<String> {
-                    tokenizer
-                        .tokenize(text)
-                        .filter_map(|token| {
-                            if token.is_word() && !token.lemma().is_empty() {
-                                Some(token.lemma().to_string())
-                            } else {
-                                None
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                }
-
                 let mut builder = TokenizerBuilder::new();
                 let stop_words = self.index.stop_words(self.wtxn)?;
                 if let Some(ref stop_words) = stop_words {
@@ -731,40 +740,58 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
                 let tokenizer = builder.build();
 
                 let mut new_synonyms = HashMap::new();
-                for (word, synonyms) in user_synonyms {
-                    // Normalize both the word and associated synonyms.
-                    let normalized_word = normalize(&tokenizer, word);
-                    let normalized_synonyms: Vec<_> = synonyms
-                        .iter()
-                        .map(|synonym| normalize(&tokenizer, synonym))
-                        .filter(|synonym| !synonym.is_empty())
-                        .collect();
+                for (original_word, synonyms) in user_synonyms {
+                    // Normalize only the key
+                    let normalized_word = normalize(&tokenizer, original_word);
 
                     // Store the normalized synonyms under the normalized word,
                     // merging the possible duplicate words.
-                    if !normalized_word.is_empty() && !normalized_synonyms.is_empty() {
-                        let entry = new_synonyms.entry(normalized_word).or_insert_with(Vec::new);
-                        entry.extend(normalized_synonyms.into_iter());
+                    if !normalized_word.is_empty() {
+                        new_synonyms
+                            .entry(normalized_word)
+                            .or_insert_with(Vec::new)
+                            .extend(synonyms.iter().cloned());
                     }
                 }
 
-                // Make sure that we don't have duplicate synonyms.
-                new_synonyms.iter_mut().for_each(|(_, synonyms)| {
-                    synonyms.sort_unstable();
-                    synonyms.dedup();
-                });
+                let new_synonyms: Vec<_> = new_synonyms
+                    .into_iter()
+                    .filter_map(|(key, mut synonyms)| {
+                        synonyms.sort_unstable();
+                        synonyms.dedup();
+                        if synonyms.is_empty() {
+                            return None;
+                        }
 
-                let old_synonyms = self.index.synonyms(self.wtxn)?;
+                        let synonyms = AssociatedSynonyms::new(synonyms);
+                        let has_synonyms = !synonyms.synonyms(&tokenizer).is_empty();
+                        if has_synonyms {
+                            Some((key, synonyms))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
 
-                if new_synonyms != old_synonyms {
-                    self.index.put_synonyms(self.wtxn, &new_synonyms, user_synonyms)?;
-                    Ok(true)
-                } else {
-                    Ok(false)
+                self.index.synonyms.clear(self.wtxn)?;
+                for (key, synonyms) in new_synonyms {
+                    // length of all words + count of delimiters
+                    let total_length = key.iter().map(String::len).sum::<usize>() + key.len();
+                    if total_length < MAX_LMDB_KEY_LENGTH && total_length != 0 {
+                        self.index.synonyms.put(self.wtxn, &key, &synonyms)?;
+                    }
                 }
+
+                self.index.put_user_defined_synonyms(self.wtxn, user_synonyms)?;
+
+                Ok(())
             }
-            Setting::Reset => Ok(self.index.delete_synonyms(self.wtxn)?),
-            Setting::NotSet => Ok(false),
+            Setting::Reset => {
+                self.index.synonyms.clear(self.wtxn)?;
+                self.index.delete_user_defined_synonyms(self.wtxn)?;
+                Ok(())
+            }
+            Setting::NotSet => Ok(()),
         }
     }
 
@@ -787,7 +814,7 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
         }
     }
 
-    fn update_filterable(&mut self) -> Result<()> {
+    fn update_filterable_attributes(&mut self) -> Result<()> {
         match self.filterable_fields {
             Setting::Set(ref fields) => {
                 self.index.put_filterable_attributes_rules(self.wtxn, fields)?;
@@ -800,7 +827,7 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
         Ok(())
     }
 
-    fn update_sortable(&mut self) -> Result<()> {
+    fn update_sortable_attributes(&mut self) -> Result<()> {
         match self.sortable_fields {
             Setting::Set(ref fields) => {
                 let mut new_fields = HashSet::new();
@@ -811,6 +838,19 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
             }
             Setting::Reset => {
                 self.index.delete_sortable_fields(self.wtxn)?;
+            }
+            Setting::NotSet => (),
+        }
+        Ok(())
+    }
+
+    fn update_foreign_keys(&mut self) -> Result<()> {
+        match self.foreign_keys {
+            Setting::Set(ref keys) => {
+                self.index.put_foreign_keys(self.wtxn, keys)?;
+            }
+            Setting::Reset => {
+                self.index.delete_foreign_keys(self.wtxn)?;
             }
             Setting::NotSet => (),
         }
@@ -1110,9 +1150,8 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
             .collect();
         let mut updated_configs = BTreeMap::new();
         let mut embedder_actions = BTreeMap::new();
-        for joined in old_configs
-            .into_iter()
-            .merge_join_by(configs.into_iter(), |(left, _), (right, _)| left.cmp(right))
+        for joined in
+            old_configs.into_iter().merge_join_by(configs, |(left, _), (right, _)| left.cmp(right))
         {
             match joined {
                 // updated config
@@ -1239,9 +1278,15 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
                         &name,
                         EmbeddingValidationContext::FullSettings,
                     )?;
+                    let is_being_quantized = setting
+                        .as_ref()
+                        .set()
+                        .and_then(|settings| settings.binary_quantized.set())
+                        .unwrap_or_default();
                     embedder_actions.insert(
                         name.clone(),
-                        EmbedderAction::with_reindex(ReindexAction::FullReindex, false),
+                        EmbedderAction::with_reindex(ReindexAction::FullReindex, false)
+                            .with_is_being_quantized(is_being_quantized),
                     );
                     let mut fragments = FragmentConfigs::new();
                     fragments.add_new_fragments(
@@ -1351,6 +1396,10 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
                     },
                 };
 
+                // Validate the document template syntax
+                Prompt::new(prompt.template.clone(), prompt.max_bytes)
+                    .map_err(UserError::InvalidChatSettingsDocumentTemplate)?;
+
                 let search_parameters = match new_search_parameters {
                     Setting::Set(sp) => {
                         let ChatSearchParams {
@@ -1424,23 +1473,24 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
         }
     }
 
-    fn legacy_execute<FP, FA>(
+    fn legacy_execute<FP>(
         mut self,
         progress_callback: FP,
-        should_abort: FA,
+        should_abort: &MustStopProcessing,
+        ip_policy: &http_client::policy::IpPolicy,
         embedder_stats: Arc<EmbedderStats>,
     ) -> Result<()>
     where
         FP: Fn(UpdateIndexingStep) + Sync,
-        FA: Fn() -> bool + Sync,
     {
         self.index.set_updated_at(self.wtxn, &OffsetDateTime::now_utc())?;
 
-        let old_inner_settings = InnerIndexSettings::from_index(self.index, self.wtxn, None)?;
+        let old_inner_settings =
+            InnerIndexSettings::from_index_inner(self.index, self.wtxn, ip_policy, None, true)?;
 
         // never trigger re-indexing
         self.update_displayed()?;
-        self.update_distinct_field()?;
+        self.update_distinct_attribute()?;
         self.update_criteria()?;
         self.update_primary_key()?;
         self.update_authorize_typos()?;
@@ -1450,10 +1500,11 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
         self.update_sort_facet_values_by()?;
         self.update_pagination_max_total_hits()?;
         self.update_search_cutoff()?;
+        self.update_foreign_keys()?;
 
         // could trigger re-indexing
-        self.update_filterable()?;
-        self.update_sortable()?;
+        self.update_filterable_attributes()?;
+        self.update_sortable_attributes()?;
         self.update_stop_words()?;
         self.update_non_separator_tokens()?;
         self.update_separator_tokens()?;
@@ -1470,7 +1521,8 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
 
         let embedding_config_updates = self.update_embedding_configs()?;
 
-        let mut new_inner_settings = InnerIndexSettings::from_index(self.index, self.wtxn, None)?;
+        let mut new_inner_settings =
+            InnerIndexSettings::from_index(self.index, self.wtxn, ip_policy, None)?;
         new_inner_settings.recompute_searchables(self.wtxn, self.index)?;
 
         let primary_key_id = self
@@ -1487,88 +1539,26 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
         );
 
         if inner_settings_diff.any_reindexing_needed() {
-            self.reindex(&progress_callback, &should_abort, inner_settings_diff, &embedder_stats)?;
-        }
-
-        Ok(())
-    }
-
-    fn execute_vector_backend<'indexer, MSP>(
-        &mut self,
-        must_stop_processing: &'indexer MSP,
-        progress: &'indexer Progress,
-    ) -> Result<()>
-    where
-        MSP: Fn() -> bool + Sync,
-    {
-        let old_backend = self.index.get_vector_store(self.wtxn)?.unwrap_or_default();
-
-        let new_backend = match self.vector_store {
-            Setting::Set(new_backend) => {
-                self.index.put_vector_store(self.wtxn, new_backend)?;
-                new_backend
-            }
-            Setting::Reset => {
-                self.index.delete_vector_store(self.wtxn)?;
-                VectorStoreBackend::default()
-            }
-            Setting::NotSet => return Ok(()),
-        };
-
-        if old_backend == new_backend {
-            return Ok(());
-        }
-
-        let embedders = self.index.embedding_configs();
-        let embedding_configs = embedders.embedding_configs(self.wtxn)?;
-        enum VectorStoreBackendChangeIndex {}
-        let embedder_count = embedding_configs.len();
-
-        let rtxn = self.index.read_txn()?;
-
-        for (i, config) in embedding_configs.into_iter().enumerate() {
-            if must_stop_processing() {
-                return Err(crate::InternalError::AbortedIndexation.into());
-            }
-            let embedder_name = &config.name;
-            progress.update_progress(VariableNameStep::<VectorStoreBackendChangeIndex>::new(
-                format!("Changing vector store backend for embedder `{embedder_name}`"),
-                i as u32,
-                embedder_count as u32,
-            ));
-            let quantized = config.config.quantized();
-            let embedder_id = embedders.embedder_id(self.wtxn, &config.name)?.unwrap();
-            let vector_store = crate::vector::VectorStore::new(
-                old_backend,
-                self.index.vector_store,
-                embedder_id,
-                quantized,
-            );
-
-            vector_store.change_backend(
-                &rtxn,
-                self.wtxn,
-                progress.clone(),
-                must_stop_processing,
-                self.indexer_config.max_memory,
+            self.reindex(
+                &progress_callback,
+                should_abort,
+                inner_settings_diff,
+                ip_policy,
+                &embedder_stats,
             )?;
         }
 
         Ok(())
     }
 
-    pub fn execute<'indexer, MSP>(
+    pub fn execute<'indexer>(
         mut self,
-        must_stop_processing: &'indexer MSP,
+        must_stop_processing: &'indexer MustStopProcessing,
         progress: &'indexer Progress,
+        ip_policy: &http_client::policy::IpPolicy,
         embedder_stats: Arc<EmbedderStats>,
-    ) -> Result<Option<ChannelCongestion>>
-    where
-        MSP: Fn() -> bool + Sync,
-    {
+    ) -> Result<Option<ChannelCongestion>> {
         progress.update_progress(SettingsIndexerStep::ChangingVectorStore);
-        // execute any pending vector store backend change
-        self.execute_vector_backend(must_stop_processing, progress)?;
 
         // force the old indexer if the environment says so
         if self.indexer_config.experimental_no_edition_2024_for_settings {
@@ -1577,102 +1567,113 @@ impl<'a, 't, 'i> Settings<'a, 't, 'i> {
                 .legacy_execute(
                     |indexing_step| tracing::debug!(update = ?indexing_step),
                     must_stop_processing,
+                    ip_policy,
                     embedder_stats,
                 )
                 .map(|_| None);
         }
 
-        // only use the new indexer when only the embedder possibly changed
-        if let Self {
-            searchable_fields: _,
-            displayed_fields: Setting::NotSet,
-            filterable_fields: Setting::NotSet,
-            sortable_fields: Setting::NotSet,
-            criteria: Setting::NotSet,
-            stop_words: Setting::NotSet, // TODO (require force reindexing of searchables)
-            non_separator_tokens: Setting::NotSet, // TODO (require force reindexing of searchables)
-            separator_tokens: Setting::NotSet, // TODO (require force reindexing of searchables)
-            dictionary: Setting::NotSet, // TODO (require force reindexing of searchables)
-            distinct_field: Setting::NotSet,
-            synonyms: Setting::NotSet,
-            primary_key: Setting::NotSet,
-            authorize_typos: Setting::NotSet,
-            min_word_len_two_typos: Setting::NotSet,
-            min_word_len_one_typo: Setting::NotSet,
-            exact_words: Setting::NotSet, // TODO (require force reindexing of searchables)
-            exact_attributes: _,
-            max_values_per_facet: Setting::NotSet,
-            sort_facet_values_by: Setting::NotSet,
-            pagination_max_total_hits: Setting::NotSet,
-            proximity_precision: _,
-            embedder_settings: _,
-            search_cutoff: Setting::NotSet,
-            localized_attributes_rules: Setting::NotSet, // TODO to start with
-            prefix_search: Setting::NotSet,              // TODO continue with this
-            facet_search: Setting::NotSet,
-            disable_on_numbers: Setting::NotSet, // TODO (require force reindexing of searchables)
-            chat: Setting::NotSet,
-            vector_store: Setting::NotSet,
-            wtxn: _,
-            index: _,
-            indexer_config: _,
-        } = &self
+        progress.update_progress(SettingsIndexerStep::UsingExperimentalIndexer);
+
+        self.index.set_updated_at(self.wtxn, &OffsetDateTime::now_utc())?;
+
+        let old_inner_settings =
+            InnerIndexSettings::from_index_inner(self.index, self.wtxn, ip_policy, None, true)?;
+
+        // Update index settings
+        let embedding_config_updates = self.update_embedding_configs()?;
+        self.update_user_defined_searchable_attributes()?;
+        self.update_exact_attributes()?;
+        self.update_proximity_precision()?;
+        self.update_filterable_attributes()?;
+        self.update_sortable_attributes()?;
+        self.update_distinct_attribute()?;
+        self.update_foreign_keys()?;
+        self.update_criteria()?;
+        self.update_displayed()?;
+        self.update_primary_key()?;
+        self.update_authorize_typos()?;
+        self.update_min_typo_word_len()?;
+        self.update_exact_words()?;
+        self.update_max_values_per_facet()?;
+        self.update_sort_facet_values_by()?;
+        self.update_pagination_max_total_hits()?;
+        self.update_search_cutoff()?;
+        self.update_chat_config()?;
+        self.update_facet_search()?;
+        self.update_prefix_search()?;
+        self.update_exact_words()?;
+        self.update_disabled_typos_terms()?;
+        self.update_stop_words()?;
+        self.update_non_separator_tokens()?;
+        self.update_separator_tokens()?;
+        self.update_dictionary()?;
+        self.update_localized_attributes_rules()?;
+        // Make sure to update the synonyms *after* updating the dictionary
+        // as the dictionary is used by the synonyms to correctly parse them.
+        self.update_synonyms()?;
+
+        // Note that we don't need to update the searchables here,
+        // as it will be done after the settings update.
+        let new_inner_settings =
+            InnerIndexSettings::from_index(self.index, self.wtxn, ip_policy, None)?;
+
+        let primary_key_id = self
+            .index
+            .primary_key(self.wtxn)?
+            .and_then(|name| new_inner_settings.fields_ids_map.id(name));
+        let settings_update_only = true;
+        let inner_settings_diff = InnerIndexSettingsDiff::new(
+            old_inner_settings,
+            new_inner_settings,
+            primary_key_id,
+            embedding_config_updates,
+            settings_update_only,
+        );
+
+        if self.index.number_of_documents(self.wtxn)? > 0
+            && inner_settings_diff.any_reindexing_needed()
         {
-            progress.update_progress(SettingsIndexerStep::UsingExperimentalIndexer);
-
-            self.index.set_updated_at(self.wtxn, &OffsetDateTime::now_utc())?;
-
-            let old_inner_settings = InnerIndexSettings::from_index(self.index, self.wtxn, None)?;
-
-            // Update index settings
-            let embedding_config_updates = self.update_embedding_configs()?;
-            self.update_user_defined_searchable_attributes()?;
-            self.update_exact_attributes()?;
-            self.update_proximity_precision()?;
-
-            // Note that we don't need to update the searchables here,
-            // as it will be done after the settings update.
-            let new_inner_settings = InnerIndexSettings::from_index(self.index, self.wtxn, None)?;
-
-            let primary_key_id = self
-                .index
-                .primary_key(self.wtxn)?
-                .and_then(|name| new_inner_settings.fields_ids_map.id(name));
-            let settings_update_only = true;
-            let inner_settings_diff = InnerIndexSettingsDiff::new(
-                old_inner_settings,
-                new_inner_settings,
-                primary_key_id,
-                embedding_config_updates,
-                settings_update_only,
-            );
-
-            if self.index.number_of_documents(self.wtxn)? > 0 {
-                reindex(
-                    self.wtxn,
-                    self.index,
-                    &self.indexer_config.thread_pool,
-                    self.indexer_config.grenad_parameters(),
-                    &inner_settings_diff,
-                    must_stop_processing,
-                    progress,
-                    embedder_stats,
-                )
-                .map(Some)
-            } else {
-                Ok(None)
-            }
-        } else {
-            progress.update_progress(SettingsIndexerStep::UsingStableIndexer);
-
-            self.legacy_execute(
-                |indexing_step| tracing::debug!(update = ?indexing_step),
+            reindex(
+                self.wtxn,
+                self.index,
+                &self.indexer_config.thread_pool,
+                self.indexer_config.grenad_parameters(),
+                &inner_settings_diff,
                 must_stop_processing,
+                progress,
+                ip_policy,
                 embedder_stats,
             )
-            .map(|_| None)
+            .map(Some)
+        } else {
+            update_index(
+                self.index,
+                self.wtxn,
+                inner_settings_diff.new.fields_ids_map.clone(),
+                None,
+                inner_settings_diff.new_embedders().clone(),
+                ip_policy,
+                self.index.field_distribution(self.wtxn)?,
+                self.index.documents_ids(self.wtxn)?,
+            )?;
+            Ok(None)
         }
     }
+}
+
+/// Normalize and tokenize a text
+pub fn normalize(tokenizer: &Tokenizer<'_>, text: &str) -> Vec<String> {
+    tokenizer
+        .tokenize(text)
+        .filter_map(|token| {
+            if token.is_word() && !token.lemma().is_empty() {
+                Some(token.lemma().to_string())
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>()
 }
 
 pub struct InnerIndexSettingsDiff {
@@ -1697,7 +1698,7 @@ pub struct InnerIndexSettingsDiff {
 
 impl InnerIndexSettingsDiff {
     #[tracing::instrument(level = "trace", skip_all, target = "indexing::settings")]
-    pub(crate) fn new(
+    pub fn new(
         old_settings: InnerIndexSettings,
         new_settings: InnerIndexSettings,
         primary_key_id: Option<FieldId>,
@@ -1887,10 +1888,13 @@ impl InnerIndexSettingsDiff {
             Some(DelAddOperation::DeletionAndAddition)
         } else if let Some(only_additional_fields) = &self.only_additional_fields {
             let additional_field = self.new.fields_ids_map.name(id).unwrap();
-            if only_additional_fields.contains(additional_field) {
-                Some(DelAddOperation::Addition)
-            } else {
+            if only_additional_fields
+                .iter()
+                .all(|f| match_field_legacy(f, additional_field) == PatternMatch::NoMatch)
+            {
                 None
+            } else {
+                Some(DelAddOperation::Addition)
             }
         } else if self.cache_user_defined_searchables {
             Some(DelAddOperation::DeletionAndAddition)
@@ -1911,7 +1915,9 @@ impl InnerIndexSettingsDiff {
         settings
             .fields_ids_map
             .iter_id_metadata()
-            .filter(|(_, metadata)| metadata.is_faceted(&settings.filterable_attributes_rules))
+            .filter(|(_, metadata)| {
+                metadata.is_faceted(&settings.filterable_attributes_rules) == PatternMatch::Match
+            })
             .map(|(id, _)| id)
             .collect()
     }
@@ -1919,10 +1925,10 @@ impl InnerIndexSettingsDiff {
     pub fn facet_fids_changed(&self) -> bool {
         for eob in merge_join_by(
             self.old.fields_ids_map.iter().filter(|(_, _, metadata)| {
-                metadata.is_faceted(&self.old.filterable_attributes_rules)
+                metadata.is_faceted(&self.old.filterable_attributes_rules) == PatternMatch::Match
             }),
             self.new.fields_ids_map.iter().filter(|(_, _, metadata)| {
-                metadata.is_faceted(&self.new.filterable_attributes_rules)
+                metadata.is_faceted(&self.new.filterable_attributes_rules) == PatternMatch::Match
             }),
             |(old_fid, _, _), (new_fid, _, _)| old_fid.cmp(new_fid),
         ) {
@@ -1995,7 +2001,7 @@ impl InnerIndexSettingsDiff {
 }
 
 #[derive(Clone)]
-pub(crate) struct InnerIndexSettings {
+pub struct InnerIndexSettings {
     pub stop_words: Option<fst::Set<Vec<u8>>>,
     pub allowed_separators: Option<BTreeSet<String>>,
     pub dictionary: Option<BTreeSet<String>>,
@@ -2021,18 +2027,36 @@ impl InnerIndexSettings {
     pub fn from_index(
         index: &Index,
         rtxn: &heed::RoTxn<'_>,
+        ip_policy: &http_client::policy::IpPolicy,
         runtime_embedders: Option<RuntimeEmbedders>,
+    ) -> Result<Self> {
+        Self::from_index_inner(index, rtxn, ip_policy, runtime_embedders, false)
+    }
+
+    /// Allow to ignore embedder errors when building the runtime embedders.
+    /// This is used when we are loading the embedders from the old settings,
+    /// avoiding to fail the indexing because of settings that would have been replaced or removed.
+    fn from_index_inner(
+        index: &Index,
+        rtxn: &heed::RoTxn<'_>,
+        ip_policy: &http_client::policy::IpPolicy,
+        runtime_embedders: Option<RuntimeEmbedders>,
+        ignore_embedder_errors: bool,
     ) -> Result<Self> {
         let stop_words = index.stop_words(rtxn)?;
         let stop_words = stop_words.map(|sw| sw.map_data(Vec::from).unwrap());
         let allowed_separators = index.allowed_separators(rtxn)?;
         let dictionary = index.dictionary(rtxn)?;
         let mut fields_ids_map = index.fields_ids_map(rtxn)?;
-        let exact_attributes = index.exact_attributes_ids(rtxn)?;
+        let exact_attributes = index.exact_attributes_ids(rtxn, &fields_ids_map)?;
         let proximity_precision = index.proximity_precision(rtxn)?.unwrap_or_default();
         let runtime_embedders = match runtime_embedders {
             Some(embedding_configs) => embedding_configs,
-            None => embedders(index.embedding_configs().embedding_configs(rtxn)?)?,
+            None => embedders(
+                index.embedding_configs().embedding_configs(rtxn)?,
+                ip_policy,
+                ignore_embedder_errors,
+            )?,
         };
         let embedder_category_id = index
             .embedding_configs()
@@ -2045,14 +2069,14 @@ impl InnerIndexSettings {
             Some(_) if index.is_geo_enabled(rtxn)? => {
                 // if `_geo` is faceted then we get the `lat` and `lng`
                 let field_ids = fields_ids_map
-                    .insert("_geo.lat")
-                    .zip(fields_ids_map.insert("_geo.lng"))
+                    .insert(RESERVED_GEO_LAT_FIELD_NAME)
+                    .zip(fields_ids_map.insert(RESERVED_GEO_LNG_FIELD_NAME))
                     .ok_or(UserError::AttributeLimitReached)?;
                 Some(field_ids)
             }
             _ => None,
         };
-        let geo_json_fid = fields_ids_map.id(RESERVED_GEOJSON_FIELD_NAME);
+        let geojson_fid = fields_ids_map.id(RESERVED_GEOJSON_FIELD_NAME);
         let localized_attributes_rules =
             index.localized_attributes_rules(rtxn)?.unwrap_or_default();
         let filterable_attributes_rules = index.filterable_attributes_rules(rtxn)?;
@@ -2084,7 +2108,7 @@ impl InnerIndexSettings {
             runtime_embedders,
             embedder_category_id,
             geo_fields_ids,
-            geojson_fid: geo_json_fid,
+            geojson_fid,
             prefix_search,
             facet_search,
             disabled_typos_terms,
@@ -2125,7 +2149,11 @@ impl InnerIndexSettings {
     }
 }
 
-fn embedders(embedding_configs: Vec<IndexEmbeddingConfig>) -> Result<RuntimeEmbedders> {
+fn embedders(
+    embedding_configs: Vec<IndexEmbeddingConfig>,
+    ip_policy: &http_client::policy::IpPolicy,
+    ignore_build_errors: bool,
+) -> Result<RuntimeEmbedders> {
     let res: Result<_> = embedding_configs
         .into_iter()
         .map(
@@ -2138,7 +2166,7 @@ fn embedders(embedding_configs: Vec<IndexEmbeddingConfig>) -> Result<RuntimeEmbe
 
                 let embedder =
                     // cache_cap: no cache needed for indexing purposes
-                    Arc::new(Embedder::new(embedder_options.clone(), 0)
+                    Arc::new(Embedder::new(embedder_options.clone(), 0, ip_policy.clone())
                         .map_err(crate::vector::Error::from)
                         .map_err(crate::Error::from)?);
 
@@ -2147,7 +2175,7 @@ fn embedders(embedding_configs: Vec<IndexEmbeddingConfig>) -> Result<RuntimeEmbe
                     .into_iter()
                     .map(|fragment| {
                         let template = JsonTemplate::new(
-                            embedder_options.fragment(&fragment.name).unwrap().clone(),
+                            embedder_options.indexing_fragment(&fragment.name).unwrap().clone(),
                         )
                         .unwrap();
 
@@ -2166,6 +2194,7 @@ fn embedders(embedding_configs: Vec<IndexEmbeddingConfig>) -> Result<RuntimeEmbe
                 ))
             },
         )
+        .filter(|r| if ignore_build_errors { r.is_ok() } else { true })
         .collect();
     res.map(RuntimeEmbedders::new)
 }
@@ -2581,14 +2610,35 @@ pub trait SettingsDelta {
     fn old_fields_ids_map(&self) -> &FieldIdMapWithMetadata;
     fn new_fields_ids_map(&self) -> &FieldIdMapWithMetadata;
 
-    fn old_searchable_attributes(&self) -> &Option<Vec<String>>;
-    fn new_searchable_attributes(&self) -> &Option<Vec<String>>;
-
     fn old_disabled_typos_terms(&self) -> &DisabledTyposTerms;
     fn new_disabled_typos_terms(&self) -> &DisabledTyposTerms;
 
     fn old_proximity_precision(&self) -> &ProximityPrecision;
     fn new_proximity_precision(&self) -> &ProximityPrecision;
+
+    fn old_prefix_search(&self) -> &PrefixSearch;
+    fn new_prefix_search(&self) -> &PrefixSearch;
+
+    fn old_stop_words(&self) -> &Option<fst::Set<Vec<u8>>>;
+    fn new_stop_words(&self) -> &Option<fst::Set<Vec<u8>>>;
+
+    fn old_dictionary(&self) -> &Option<BTreeSet<String>>;
+    fn new_dictionary(&self) -> &Option<BTreeSet<String>>;
+
+    fn old_allowed_separators(&self) -> &Option<BTreeSet<String>>;
+    fn new_allowed_separators(&self) -> &Option<BTreeSet<String>>;
+
+    fn old_localized_attributes_rules(&self) -> &[LocalizedAttributesRule];
+    fn new_localized_attributes_rules(&self) -> &[LocalizedAttributesRule];
+
+    fn old_filterable_rules(&self) -> &[FilterableAttributesRule];
+    fn new_filterable_rules(&self) -> &[FilterableAttributesRule];
+
+    fn old_geo_fields_ids(&self) -> Option<(FieldId, FieldId)>;
+    fn new_geo_fields_ids(&self) -> Option<(FieldId, FieldId)>;
+
+    fn old_geojson_field_id(&self) -> Option<FieldId>;
+    fn new_geojson_field_id(&self) -> Option<FieldId>;
 
     fn old_embedders(&self) -> &RuntimeEmbedders;
     fn new_embedders(&self) -> &RuntimeEmbedders;
@@ -2616,13 +2666,6 @@ impl SettingsDelta for InnerIndexSettingsDiff {
         &self.new.fields_ids_map
     }
 
-    fn old_searchable_attributes(&self) -> &Option<Vec<String>> {
-        &self.old.user_defined_searchable_attributes
-    }
-    fn new_searchable_attributes(&self) -> &Option<Vec<String>> {
-        &self.new.user_defined_searchable_attributes
-    }
-
     fn old_disabled_typos_terms(&self) -> &DisabledTyposTerms {
         &self.old.disabled_typos_terms
     }
@@ -2635,6 +2678,62 @@ impl SettingsDelta for InnerIndexSettingsDiff {
     }
     fn new_proximity_precision(&self) -> &ProximityPrecision {
         &self.new.proximity_precision
+    }
+
+    fn old_prefix_search(&self) -> &PrefixSearch {
+        &self.old.prefix_search
+    }
+    fn new_prefix_search(&self) -> &PrefixSearch {
+        &self.new.prefix_search
+    }
+
+    fn old_stop_words(&self) -> &Option<fst::Set<Vec<u8>>> {
+        &self.old.stop_words
+    }
+    fn new_stop_words(&self) -> &Option<fst::Set<Vec<u8>>> {
+        &self.new.stop_words
+    }
+
+    fn old_dictionary(&self) -> &Option<BTreeSet<String>> {
+        &self.old.dictionary
+    }
+    fn new_dictionary(&self) -> &Option<BTreeSet<String>> {
+        &self.new.dictionary
+    }
+
+    fn old_allowed_separators(&self) -> &Option<BTreeSet<String>> {
+        &self.old.allowed_separators
+    }
+    fn new_allowed_separators(&self) -> &Option<BTreeSet<String>> {
+        &self.new.allowed_separators
+    }
+
+    fn old_localized_attributes_rules(&self) -> &[LocalizedAttributesRule] {
+        &self.old.localized_attributes_rules
+    }
+    fn new_localized_attributes_rules(&self) -> &[LocalizedAttributesRule] {
+        &self.new.localized_attributes_rules
+    }
+
+    fn old_filterable_rules(&self) -> &[FilterableAttributesRule] {
+        &self.old.filterable_attributes_rules
+    }
+    fn new_filterable_rules(&self) -> &[FilterableAttributesRule] {
+        &self.new.filterable_attributes_rules
+    }
+
+    fn old_geo_fields_ids(&self) -> Option<(FieldId, FieldId)> {
+        self.old.geo_fields_ids
+    }
+    fn new_geo_fields_ids(&self) -> Option<(FieldId, FieldId)> {
+        self.new.geo_fields_ids
+    }
+
+    fn old_geojson_field_id(&self) -> Option<FieldId> {
+        self.old.geojson_fid
+    }
+    fn new_geojson_field_id(&self) -> Option<FieldId> {
+        self.new.geojson_fid
     }
 
     fn old_embedders(&self) -> &RuntimeEmbedders {

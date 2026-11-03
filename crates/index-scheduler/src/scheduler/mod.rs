@@ -2,10 +2,10 @@ mod autobatcher;
 #[cfg(test)]
 mod autobatcher_test;
 #[cfg(not(feature = "enterprise"))]
-mod community_edition;
+pub mod community_edition;
 mod create_batch;
 #[cfg(feature = "enterprise")]
-mod enterprise_edition;
+pub mod enterprise_edition;
 
 mod process_batch;
 mod process_dump_creation;
@@ -24,10 +24,10 @@ mod test_failure;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
 
 use meilisearch_types::error::ResponseError;
 use meilisearch_types::heed::{Env, WithoutTls};
+use meilisearch_types::index_uid::AnyIndex;
 use meilisearch_types::milli::update::S3SnapshotOptions;
 use meilisearch_types::milli::{self, MustStopProcessing};
 use meilisearch_types::tasks::Status;
@@ -35,7 +35,6 @@ use process_batch::ProcessBatchInfo;
 use rayon::current_num_threads;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use roaring::RoaringBitmap;
-use synchronoise::SignalEvent;
 
 use crate::processing::{AtomicTaskStep, BatchProgress};
 use crate::{Error, IndexScheduler, IndexSchedulerOptions, Result, TickOutcome};
@@ -44,8 +43,11 @@ pub struct Scheduler {
     /// A boolean that can be set to true to stop the currently processing tasks.
     pub must_stop_processing: MustStopProcessing,
 
-    /// Get a signal when a batch needs to be processed.
-    pub(crate) wake_up: Arc<SignalEvent>,
+    /// Receive signals for when to process tasks or when anything changes in the tasks queue.
+    pub wake_up: tokio::sync::broadcast::Receiver<ModifiedTasks>,
+
+    /// Send signals to wake up the listening part and react to tasks changes.
+    pub waker: tokio::sync::broadcast::Sender<ModifiedTasks>,
 
     /// Whether auto-batching is enabled or not.
     pub(crate) autobatching_enabled: bool,
@@ -73,8 +75,8 @@ pub struct Scheduler {
     /// 0 disables the cache.
     pub(crate) embedding_cache_cap: usize,
 
-    /// Snapshot compaction status.
-    pub(crate) experimental_no_snapshot_compaction: bool,
+    /// IP policy for requests performed by the index scheduler.
+    pub(crate) ip_policy: http_client::policy::IpPolicy,
 
     /// S3 Snapshot options.
     pub(crate) s3_snapshot_options: Option<S3SnapshotOptions>,
@@ -84,7 +86,8 @@ impl Scheduler {
     pub(crate) fn private_clone(&self) -> Self {
         Self {
             must_stop_processing: self.must_stop_processing.clone(),
-            wake_up: self.wake_up.clone(),
+            wake_up: self.wake_up.resubscribe(),
+            waker: self.waker.clone(),
             autobatching_enabled: self.autobatching_enabled,
             max_number_of_batched_tasks: self.max_number_of_batched_tasks,
             batched_tasks_size_limit: self.batched_tasks_size_limit,
@@ -93,8 +96,8 @@ impl Scheduler {
             auth_env: self.auth_env.clone(),
             version_file_path: self.version_file_path.clone(),
             embedding_cache_cap: self.embedding_cache_cap,
-            experimental_no_snapshot_compaction: self.experimental_no_snapshot_compaction,
             s3_snapshot_options: self.s3_snapshot_options.clone(),
+            ip_policy: self.ip_policy.clone(),
         }
     }
 
@@ -116,21 +119,24 @@ impl Scheduler {
             index_count: _,
             indexer_config,
             autobatching_enabled,
-            cleanup_enabled: _,
             max_number_of_tasks: _,
             max_number_of_batched_tasks,
             batched_tasks_size_limit,
             export_default_payload_size_bytes: _,
             instance_features: _,
-            auto_upgrade: _,
             embedding_cache_cap,
-            experimental_no_snapshot_compaction,
+            ip_policy,
+            dsr_fuel: _,
         } = options;
+
+        let (waker, wake_up) = tokio::sync::broadcast::channel(32);
+        // we want to start the loop right away in case meilisearch was ctrl+Ced while processing things
+        let _ = waker.send(ModifiedTasks::StartProcessing).unwrap();
 
         Scheduler {
             must_stop_processing: MustStopProcessing::default(),
-            // we want to start the loop right away in case meilisearch was ctrl+Ced while processing things
-            wake_up: Arc::new(SignalEvent::auto(true)),
+            wake_up,
+            waker,
             autobatching_enabled: *autobatching_enabled,
             max_number_of_batched_tasks: *max_number_of_batched_tasks,
             batched_tasks_size_limit: *batched_tasks_size_limit,
@@ -139,7 +145,7 @@ impl Scheduler {
             auth_env,
             version_file_path: version_file_path.clone(),
             embedding_cache_cap: *embedding_cache_cap,
-            experimental_no_snapshot_compaction: *experimental_no_snapshot_compaction,
+            ip_policy: ip_policy.clone(),
             s3_snapshot_options: indexer_config.s3_snapshot_options.clone(),
         }
     }
@@ -168,11 +174,9 @@ impl IndexScheduler {
 
         let previous_processing_batch = self.processing_tasks.write().unwrap().stop_processing();
 
-        if self.cleanup_enabled {
-            let mut wtxn = self.env.write_txn()?;
-            self.queue.cleanup_task_queue(&mut wtxn)?;
-            wtxn.commit()?;
-        }
+        let mut wtxn = self.env.write_txn()?;
+        self.queue.cleanup_task_queue(&mut wtxn)?;
+        wtxn.commit()?;
 
         let rtxn = self.env.read_txn().map_err(Error::HeedTransaction)?;
         let (batch, mut processing_batch) = match self
@@ -203,6 +207,8 @@ impl IndexScheduler {
 
         #[cfg(test)]
         self.breakpoint(crate::test_utils::Breakpoint::BatchCreated);
+
+        self.scheduler.waker.send(ModifiedTasks::Some { ids: ids.clone() }).unwrap();
 
         // 2. Process the tasks
         let res = {
@@ -262,6 +268,7 @@ impl IndexScheduler {
         progress.update_progress(BatchProgress::WritingTasksToDisk);
 
         processing_batch.finished();
+
         // whether the batch made progress.
         // a batch make progress if it failed or if it contains at least one fully processed (or cancelled) task.
         //
@@ -350,7 +357,8 @@ impl IndexScheduler {
                 // fixme: add index_uid to match to avoid the unwrap
                 let index_uid = index_uid.unwrap();
                 // fixme: handle error more gracefully? not sure when this could happen
-                self.index_mapper.resize_index(&wtxn, &index_uid)?;
+
+                self.index_mapper.resize_index(&wtxn, AnyIndex::new(&index_uid))?;
                 wtxn.abort();
 
                 tracing::info!("The max database size was reached. Resizing the index.");
@@ -381,7 +389,12 @@ impl IndexScheduler {
                         .tasks
                         .get_task(&wtxn, id)
                         .map_err(|e| Error::UnrecoverableError(Box::new(e)))?
-                        .ok_or(Error::CorruptedTaskQueue)?;
+                        .ok_or_else(|| Error::CorruptedTaskQueue {
+                            file: file!(),
+                            message: format!(
+                                "Task content not found for uid `{id}` when updating the tasks for process batch failure"
+                            ),
+                        })?;
                     task.status = Status::Failed;
                     task.error = Some(error.clone());
                     task.details = task.details.map(|d| d.to_failed());
@@ -438,6 +451,8 @@ impl IndexScheduler {
 
         wtxn.commit().map_err(Error::HeedTransaction)?;
 
+        self.scheduler.waker.send(ModifiedTasks::Some { ids: ids.clone() }).unwrap();
+
         if batch_made_progress {
             // We should stop processing AFTER everything is processed and written to disk otherwise, a batch (which only lives in RAM) may appear in the processing task
             // and then become « not found » for some time until the commit everything is written and the final commit is made.
@@ -456,7 +471,12 @@ impl IndexScheduler {
                         .tasks
                         .get_task(&rtxn, id)
                         .map_err(|e| Error::UnrecoverableError(Box::new(e)))?
-                        .ok_or(Error::CorruptedTaskQueue)?;
+                        .ok_or_else(|| Error::CorruptedTaskQueue {
+                            file: file!(),
+                            message: format!(
+                                "Task content not found for uid `{id}` when deleting the persisted task data"
+                            ),
+                        })?;
                     if let Err(e) = self.queue.delete_persisted_task_data(&task) {
                         tracing::error!(
                         "Failure to delete the content files associated with task {}. Error: {e}",
@@ -478,4 +498,10 @@ impl IndexScheduler {
             Ok(TickOutcome::TickAgain(processed_tasks))
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub enum ModifiedTasks {
+    StartProcessing,
+    Some { ids: RoaringBitmap },
 }

@@ -6,7 +6,7 @@ pub mod openai;
 pub mod rest;
 
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
 use composite::SubEmbedderOptions;
@@ -15,7 +15,10 @@ use crate::progress::EmbedderStats;
 use crate::prompt::PromptData;
 use crate::vector::error::{EmbedError, NewEmbedderError};
 use crate::vector::{DistributionShift, Embedding};
-use crate::ThreadPoolNoAbort;
+use crate::{fetch_from_env_or, ThreadPoolNoAbort};
+
+pub static EMBEDDER_ERROR_RATE_THRESHOLD: LazyLock<f32> =
+    LazyLock::new(|| fetch_from_env_or("MEILI_EXPERIMENTAL_EMBEDDER_ERROR_RATE_THRESHOLD", 0.20));
 
 /// An embedder can be used to transform text into embeddings.
 #[derive(Debug)]
@@ -76,7 +79,7 @@ pub enum EmbedderOptions {
 }
 
 impl EmbedderOptions {
-    pub fn fragment(&self, name: &str) -> Option<&serde_json::Value> {
+    pub fn indexing_fragment(&self, name: &str) -> Option<&serde_json::Value> {
         match &self {
             EmbedderOptions::HuggingFace(_)
             | EmbedderOptions::OpenAi(_)
@@ -90,6 +93,65 @@ impl EmbedderOptions {
                     embedder_options.indexing_fragments.get(name)
                 } else {
                     None
+                }
+            }
+        }
+    }
+
+    pub fn search_fragment(&self, name: &str) -> Option<&serde_json::Value> {
+        match &self {
+            EmbedderOptions::HuggingFace(_)
+            | EmbedderOptions::OpenAi(_)
+            | EmbedderOptions::Ollama(_)
+            | EmbedderOptions::UserProvided(_) => None,
+            EmbedderOptions::Rest(embedder_options) => embedder_options.search_fragments.get(name),
+            EmbedderOptions::Composite(embedder_options) => {
+                if let SubEmbedderOptions::Rest(embedder_options) = &embedder_options.search {
+                    embedder_options.search_fragments.get(name)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn indexing_fragments<'a>(&'a self) -> impl Iterator<Item = &'a str> + 'a {
+        match &self {
+            EmbedderOptions::HuggingFace(_)
+            | EmbedderOptions::OpenAi(_)
+            | EmbedderOptions::Ollama(_)
+            | EmbedderOptions::UserProvided(_) => either::Left(std::iter::empty()),
+            EmbedderOptions::Rest(embedder_options) => either::Right(
+                embedder_options.indexing_fragments.keys().map(std::ops::Deref::deref),
+            ),
+            EmbedderOptions::Composite(embedder_options) => {
+                if let SubEmbedderOptions::Rest(embedder_options) = &embedder_options.index {
+                    either::Right(
+                        embedder_options.indexing_fragments.keys().map(std::ops::Deref::deref),
+                    )
+                } else {
+                    either::Left(std::iter::empty())
+                }
+            }
+        }
+    }
+
+    pub fn search_fragments<'a>(&'a self) -> impl Iterator<Item = &'a str> + 'a {
+        match &self {
+            EmbedderOptions::HuggingFace(_)
+            | EmbedderOptions::OpenAi(_)
+            | EmbedderOptions::Ollama(_)
+            | EmbedderOptions::UserProvided(_) => either::Left(std::iter::empty()),
+            EmbedderOptions::Rest(embedder_options) => {
+                either::Right(embedder_options.search_fragments.keys().map(std::ops::Deref::deref))
+            }
+            EmbedderOptions::Composite(embedder_options) => {
+                if let SubEmbedderOptions::Rest(embedder_options) = &embedder_options.search {
+                    either::Right(
+                        embedder_options.search_fragments.keys().map(std::ops::Deref::deref),
+                    )
+                } else {
+                    either::Left(std::iter::empty())
                 }
             }
         }
@@ -113,6 +175,27 @@ impl EmbedderOptions {
             }
         }
     }
+
+    pub fn has_document_template(&self) -> bool {
+        match &self {
+            EmbedderOptions::HuggingFace(_)
+            | EmbedderOptions::OpenAi(_)
+            | EmbedderOptions::Ollama(_) => true,
+            EmbedderOptions::UserProvided(_) => false,
+            EmbedderOptions::Rest(embedder_options) => {
+                embedder_options.indexing_fragments.is_empty()
+            }
+            EmbedderOptions::Composite(embedder_options) => match &embedder_options.index {
+                SubEmbedderOptions::HuggingFace(_)
+                | SubEmbedderOptions::OpenAi(_)
+                | SubEmbedderOptions::Ollama(_) => true,
+                SubEmbedderOptions::UserProvided(_) => false,
+                SubEmbedderOptions::Rest(embedder_options) => {
+                    embedder_options.indexing_fragments.is_empty()
+                }
+            },
+        }
+    }
 }
 
 impl Default for EmbedderOptions {
@@ -126,16 +209,17 @@ impl Embedder {
     pub fn new(
         options: EmbedderOptions,
         cache_cap: usize,
+        ip_policy: http_client::policy::IpPolicy,
     ) -> std::result::Result<Self, NewEmbedderError> {
         Ok(match options {
             EmbedderOptions::HuggingFace(options) => {
                 Self::HuggingFace(hf::Embedder::new(options, cache_cap)?)
             }
             EmbedderOptions::OpenAi(options) => {
-                Self::OpenAi(openai::Embedder::new(options, cache_cap)?)
+                Self::OpenAi(openai::Embedder::new(options, cache_cap, ip_policy)?)
             }
             EmbedderOptions::Ollama(options) => {
-                Self::Ollama(ollama::Embedder::new(options, cache_cap)?)
+                Self::Ollama(ollama::Embedder::new(options, cache_cap, ip_policy)?)
             }
             EmbedderOptions::UserProvided(options) => {
                 Self::UserProvided(manual::Embedder::new(options))
@@ -144,9 +228,10 @@ impl Embedder {
                 options,
                 cache_cap,
                 rest::ConfigurationSource::User,
+                ip_policy,
             )?),
             EmbedderOptions::Composite(options) => {
-                Self::Composite(composite::Embedder::new(options, cache_cap)?)
+                Self::Composite(composite::Embedder::new(options, cache_cap, ip_policy)?)
             }
         })
     }

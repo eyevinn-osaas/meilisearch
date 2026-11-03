@@ -6,6 +6,7 @@ use big_s::S;
 use bumpalo::Bump;
 use either::{Either, Left, Right};
 use heed::EnvOpenOptions;
+use http_client::policy::IpPolicy;
 use maplit::{btreemap, hashset};
 use milli::progress::Progress;
 use milli::update::new::indexer;
@@ -13,7 +14,7 @@ use milli::update::{IndexerConfig, MissingDocumentPolicy, Settings};
 use milli::vector::RuntimeEmbedders;
 use milli::{
     normalize_facet, AscDesc, Criterion, DocumentId, FilterableAttributesRule, Index, Member,
-    TermsMatchingStrategy,
+    MustStopProcessing, TermsMatchingStrategy,
 };
 use serde::{Deserialize, Deserializer};
 use slice_group_by::GroupBy;
@@ -38,7 +39,7 @@ pub fn setup_search_index_with_criteria(criteria: &[Criterion]) -> Index {
     let options = EnvOpenOptions::new();
     let mut options = options.read_txn_without_tls();
     options.map_size(10 * 1024 * 1024); // 10 MiB
-    let index = Index::new(options, &path, true).unwrap();
+    let index = Index::new(options, &path, milli::CreateOrOpen::create_without_shards()).unwrap();
 
     let mut wtxn = index.write_txn().unwrap();
     let config = IndexerConfig::default();
@@ -65,7 +66,15 @@ pub fn setup_search_index_with_criteria(criteria: &[Criterion]) -> Index {
         S("america") => vec![S("the united states")],
     });
     builder.set_searchable_fields(vec![S("title"), S("description")]);
-    builder.execute(&|| false, &Progress::default(), Default::default()).unwrap();
+    builder
+        .execute(
+            &MustStopProcessing::default(),
+            &Progress::quiet(),
+            // NO DANGER: test
+            &IpPolicy::danger_always_allow(),
+            Default::default(),
+        )
+        .unwrap();
     wtxn.commit().unwrap();
 
     // index documents
@@ -95,8 +104,8 @@ pub fn setup_search_index_with_criteria(criteria: &[Criterion]) -> Index {
             &rtxn,
             None,
             &mut new_fields_ids_map,
-            &|| false,
-            Progress::default(),
+            &MustStopProcessing::default(),
+            Progress::quiet(),
             None,
         )
         .unwrap();
@@ -115,8 +124,10 @@ pub fn setup_search_index_with_criteria(criteria: &[Criterion]) -> Index {
         primary_key,
         &document_changes,
         embedders,
-        &|| false,
-        &Progress::default(),
+        &MustStopProcessing::default(),
+        &Progress::quiet(),
+        // NO DANGER: test
+        &IpPolicy::danger_always_allow(),
         &Default::default(),
     )
     .unwrap();
@@ -154,6 +165,9 @@ pub fn expected_order(
                     group.sort_by_key(|d| d.attribute_rank);
                     new_groups
                         .extend(group.linear_group_by_key(|d| d.attribute_rank).map(Vec::from));
+                }
+                Criterion::AttributeRank | Criterion::WordPosition => {
+                    unreachable!("documents do not have attribute rank or position")
                 }
                 Criterion::Exactness => {
                     group.sort_by_key(|d| d.exact_rank);

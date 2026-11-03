@@ -4,17 +4,21 @@ use std::fmt;
 use std::str::FromStr;
 
 use deserr::Deserr;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::error::{Code, ErrorCode};
 
-/// An index uid is composed of only ascii alphanumeric characters, - and _, between 1 and 400
-/// bytes long
-#[derive(Debug, Clone, PartialEq, Eq, Deserr, PartialOrd, Ord, Serialize, ToSchema)]
+#[derive(
+    Debug, Clone, Deserialize, PartialEq, Eq, Deserr, PartialOrd, Ord, Serialize, ToSchema, Hash,
+)]
 #[deserr(try_from(String) = IndexUid::try_from -> IndexUidFormatError)]
+#[serde(try_from = "String")]
 #[schema(value_type = String, example = "movies")]
 pub struct IndexUid(String);
+
+// manual impl: don't want to botch the serde try_from
+impl routes::RequestBody for IndexUid {}
 
 impl IndexUid {
     pub fn new_unchecked(s: impl AsRef<str>) -> Self {
@@ -103,5 +107,85 @@ impl Error for IndexUidFormatError {}
 impl ErrorCode for IndexUidFormatError {
     fn error_code(&self) -> Code {
         Code::InvalidIndexUid
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct AnyIndex<'a>(&'a str);
+
+impl<'a> AnyIndex<'a> {
+    pub fn new(uid: &'a str) -> Self {
+        Self(uid)
+    }
+
+    pub fn uid(&self) -> &'a str {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct UserIndex<'a>(&'a str);
+
+pub const RESERVED_UID_PREFIX: &str = ".meili";
+
+impl<'a> UserIndex<'a> {
+    pub fn new(uid: &'a str) -> Option<Self> {
+        if uid.starts_with(RESERVED_UID_PREFIX) {
+            None
+        } else {
+            Some(Self(uid))
+        }
+    }
+
+    pub fn uid(&self) -> &'a str {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct DsrIndex;
+
+impl DsrIndex {
+    pub const fn dsr_uid() -> &'static str {
+        ".meili_dsr"
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ForeignIndexUid(pub IndexUid);
+
+impl std::borrow::Borrow<str> for ForeignIndexUid {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for ForeignIndexUid {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SourceFieldName(pub String);
+
+impl AsRef<str> for SourceFieldName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SourceIndexUid(pub IndexUid);
+
+impl std::borrow::Borrow<str> for SourceIndexUid {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SourceIndexUid {
+    fn as_ref(&self) -> &str {
+        &self.0
     }
 }

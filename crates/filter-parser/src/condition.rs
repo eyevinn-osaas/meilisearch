@@ -14,25 +14,27 @@ use Condition::*;
 
 use crate::error::IResultExt;
 use crate::value::{parse_vector_value, parse_vector_value_cut};
-use crate::{parse_value, Error, ErrorKind, FilterCondition, IResult, Span, Token, VectorFilter};
+use crate::{
+    parse_value, Error, ErrorKind, FilterCondition, IResult, Span, Token, TokenLike, VectorFilter,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Condition<'a> {
-    GreaterThan(Token<'a>),
-    GreaterThanOrEqual(Token<'a>),
-    Equal(Token<'a>),
-    NotEqual(Token<'a>),
+pub enum Condition {
+    GreaterThan(Token),
+    GreaterThanOrEqual(Token),
+    Equal(Token),
+    NotEqual(Token),
     Null,
     Empty,
     Exists,
-    LowerThan(Token<'a>),
-    LowerThanOrEqual(Token<'a>),
-    Between { from: Token<'a>, to: Token<'a> },
-    Contains { keyword: Token<'a>, word: Token<'a> },
-    StartsWith { keyword: Token<'a>, word: Token<'a> },
+    LowerThan(Token),
+    LowerThanOrEqual(Token),
+    Between { from: Token, to: Token },
+    Contains { keyword: Token, word: Token },
+    StartsWith { keyword: Token, word: Token },
 }
 
-impl Condition<'_> {
+impl Condition {
     pub fn operator(&self) -> &str {
         match self {
             Condition::GreaterThan(_) => ">",
@@ -116,24 +118,27 @@ pub fn parse_not_exists(input: Span) -> IResult<FilterCondition> {
 }
 
 fn parse_vectors(input: Span) -> IResult<(Token, Option<Token>, VectorFilter)> {
-    let (input, _) = multispace0(input)?;
-    let (input, fid) = tag("_vectors")(input)?;
+    let (input, _) = multispace0(input.clone())?;
+    let (input, fid) = tag("_vectors")(input.clone())?;
 
-    if let Ok((input, _)) = multispace1::<_, crate::Error>(input) {
+    if let Ok((input, _)) = multispace1::<_, crate::Error>(input.clone()) {
         return Ok((input, (Token::from(fid), None, VectorFilter::None)));
     }
 
-    let (input, _) = char('.')(input)?;
+    let (input, _) = char('.')(input.clone())?;
 
     // From this point, we are certain this is a vector filter, so our errors must be final.
     // We could use nom's `cut` but it's better to be explicit about the errors
 
-    if let Ok((_, space)) = tag::<_, _, ()>(" ")(input) {
-        return Err(crate::Error::failure_from_kind(space, ErrorKind::VectorFilterMissingEmbedder));
+    if let Ok((_, space)) = tag::<_, _, ()>(" ")(input.clone()) {
+        return Err(crate::Error::failure_from_kind(
+            space.into(),
+            ErrorKind::VectorFilterMissingEmbedder,
+        ));
     }
 
     let (input, embedder_name) =
-        parse_vector_value_cut(input, ErrorKind::VectorFilterInvalidEmbedder)?;
+        parse_vector_value_cut(input.clone(), ErrorKind::VectorFilterInvalidEmbedder)?;
 
     let (input, filter) = alt((
         map(
@@ -149,11 +154,13 @@ fn parse_vectors(input: Span) -> IResult<(Token, Option<Token>, VectorFilter)> {
         value(VectorFilter::None, nom::combinator::success("")),
     ))(input)?;
 
-    if let Ok((input, point)) = tag::<_, _, ()>(".")(input) {
-        let opt_value = parse_vector_value(input).ok().map(|(_, v)| v);
-        let value =
-            opt_value.as_ref().map(|v| v.value().to_owned()).unwrap_or_else(|| point.to_string());
-        let context = opt_value.map(|v| v.original_span()).unwrap_or(point);
+    if let Ok((input, point)) = tag::<_, _, ()>(".")(input.clone()) {
+        let opt_value: Option<Token> = parse_vector_value(input).ok().map(|(_, v)| v);
+        let value = opt_value
+            .as_ref()
+            .map(|v| v.fragment().to_owned())
+            .unwrap_or_else(|| point.to_string());
+        let context = opt_value.unwrap_or(point.into());
         let previous_kind = match filter {
             VectorFilter::Fragment(_) => Some("fragments"),
             VectorFilter::DocumentTemplate => Some("documentTemplate"),
@@ -162,7 +169,7 @@ fn parse_vectors(input: Span) -> IResult<(Token, Option<Token>, VectorFilter)> {
             VectorFilter::None => None,
         };
         return Err(Error::failure_from_kind(
-            context,
+            context.span,
             ErrorKind::VectorFilterUnknownSuffix(previous_kind, value),
         ));
     }
@@ -174,22 +181,24 @@ fn parse_vectors(input: Span) -> IResult<(Token, Option<Token>, VectorFilter)> {
 
 /// vectors_exists          = vectors ("EXISTS" | ("NOT" WS+ "EXISTS"))
 pub fn parse_vectors_exists(input: Span) -> IResult<FilterCondition> {
-    let (input, (fid, embedder, filter)) = parse_vectors(input)?;
+    let (input, (fid, embedder, filter)) = parse_vectors(input.clone())?;
 
     // Try parsing "EXISTS" first
-    if let Ok((input, _)) = tag::<_, _, ()>("EXISTS")(input) {
+    if let Ok((input, _)) = tag::<_, _, ()>("EXISTS")(input.clone()) {
         return Ok((input, FilterCondition::VectorExists { fid, embedder, filter }));
     }
 
     // Try parsing "NOT EXISTS"
-    if let Ok((input, _)) = tuple::<_, _, (), _>((tag("NOT"), multispace1, tag("EXISTS")))(input) {
+    if let Ok((input, _)) =
+        tuple::<_, _, (), _>((tag("NOT"), multispace1, tag("EXISTS")))(input.clone())
+    {
         return Ok((
             input,
             FilterCondition::Not(Box::new(FilterCondition::VectorExists { fid, embedder, filter })),
         ));
     }
 
-    Err(crate::Error::failure_from_kind(input, ErrorKind::VectorFilterOperation))
+    Err(crate::Error::failure_from_kind(input.into(), ErrorKind::VectorFilterOperation))
 }
 
 /// contains        = value "CONTAINS" value
@@ -198,10 +207,7 @@ pub fn parse_contains(input: Span) -> IResult<FilterCondition> {
         tuple((parse_value, tag("CONTAINS"), cut(parse_value)))(input)?;
     Ok((
         input,
-        FilterCondition::Condition {
-            fid,
-            op: Contains { keyword: Token { span: contains, value: None }, word: value },
-        },
+        FilterCondition::Condition { fid, op: Contains { keyword: contains.into(), word: value } },
     ))
 }
 
@@ -215,7 +221,7 @@ pub fn parse_not_contains(input: Span) -> IResult<FilterCondition> {
         input,
         FilterCondition::Not(Box::new(FilterCondition::Condition {
             fid,
-            op: Contains { keyword: Token { span: contains, value: None }, word: value },
+            op: Contains { keyword: contains.into(), word: value },
         })),
     ))
 }
@@ -228,7 +234,7 @@ pub fn parse_starts_with(input: Span) -> IResult<FilterCondition> {
         input,
         FilterCondition::Condition {
             fid,
-            op: StartsWith { keyword: Token { span: starts_with, value: None }, word: value },
+            op: StartsWith { keyword: starts_with.into(), word: value },
         },
     ))
 }
@@ -243,7 +249,7 @@ pub fn parse_not_starts_with(input: Span) -> IResult<FilterCondition> {
         input,
         FilterCondition::Not(Box::new(FilterCondition::Condition {
             fid,
-            op: StartsWith { keyword: Token { span: starts_with, value: None }, word: value },
+            op: StartsWith { keyword: starts_with.into(), word: value },
         })),
     ))
 }

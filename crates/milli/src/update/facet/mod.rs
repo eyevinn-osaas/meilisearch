@@ -102,6 +102,8 @@ use crate::{try_split_array_at, FieldId, Index, Result};
 
 pub mod bulk;
 pub mod incremental;
+#[cfg(test)]
+mod incremental_test;
 pub mod new_incremental;
 
 /// A builder used to add new elements to the `facet_id_string_docids` or `facet_id_f64_docids` databases.
@@ -110,7 +112,7 @@ pub mod new_incremental;
 /// a bulk update method or an incremental update method.
 pub struct FacetsUpdate<'i> {
     index: &'i Index,
-    database: heed::Database<FacetGroupKeyCodec<BytesRefCodec>, FacetGroupValueCodec>,
+    database: heed::Database<'static, FacetGroupKeyCodec<BytesRefCodec>, FacetGroupValueCodec>,
     facet_type: FacetType,
     delta_data: Merger<BufReader<File>, MergeDeladdCboRoaringBitmaps>,
     normalized_delta_data: Option<Merger<BufReader<File>, MergeDeladdBtreesetString>>,
@@ -353,7 +355,7 @@ pub(crate) mod test_helpers {
 
     use grenad::MergerBuilder;
     use heed::types::Bytes;
-    use heed::{BytesDecode, BytesEncode, Env, RoTxn, RwTxn, WithoutTls};
+    use heed::{BytesDecode, BytesEncode, CommitOrAbort, Env, RoTxn, RwTxn, WithoutTls};
     use roaring::RoaringBitmap;
 
     use super::bulk::FacetsUpdateBulkInner;
@@ -392,7 +394,8 @@ pub(crate) mod test_helpers {
             BytesEncode<'a> + BytesDecode<'a, DItem = <BoundCodec as BytesEncode<'a>>::EItem>,
     {
         pub env: Env<WithoutTls>,
-        pub content: heed::Database<FacetGroupKeyCodec<BytesRefCodec>, FacetGroupValueCodec>,
+        pub content:
+            heed::Database<'static, FacetGroupKeyCodec<BytesRefCodec>, FacetGroupValueCodec>,
         pub group_size: Cell<u8>,
         pub min_level_size: Cell<u8>,
         pub max_group_size: Cell<u8>,
@@ -418,9 +421,13 @@ pub(crate) mod test_helpers {
             let options = options.map_size(4096 * 4 * 1000 * 100);
             let tempdir = tempfile::TempDir::new().unwrap();
             let env = unsafe { options.open(tempdir.path()) }.unwrap();
-            let mut wtxn = env.write_txn().unwrap();
-            let content = env.create_database(&mut wtxn, None).unwrap();
-            wtxn.commit().unwrap();
+            let wtxn = env.write_txn().unwrap();
+            let content = env
+                .create_databases_and_commit(wtxn, |dbo, wtxn| {
+                    dbo.create_database(wtxn, None).map(CommitOrAbort::<_, ()>::Commit)
+                })
+                .unwrap()
+                .unwrap_commit();
 
             FacetIndex {
                 content,
@@ -603,7 +610,7 @@ pub(crate) mod test_helpers {
 mod comparison_bench {
     use std::iter::once;
 
-    use rand::Rng;
+    use rand::{Rng, RngExt as _};
     use roaring::RoaringBitmap;
 
     use super::test_helpers::FacetIndex;
@@ -621,7 +628,7 @@ mod comparison_bench {
     fn benchmark_facet_indexing() {
         let mut facet_value = 0;
 
-        let mut r = rand::thread_rng();
+        let mut r = rand::rng();
 
         for i in 1..=20 {
             let size = 50_000 * i;
@@ -648,7 +655,7 @@ mod comparison_bench {
                 // insert one document
                 //
                 for _ in 0..nbr_doc {
-                    index.insert(&mut txn, 0, &r.gen(), &once(1).collect());
+                    index.insert(&mut txn, 0, &r.random(), &once(1).collect());
                 }
                 let time_spent = timer.elapsed().as_millis();
                 println!("    add {nbr_doc} : {time_spent}ms");

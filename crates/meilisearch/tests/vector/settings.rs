@@ -1,6 +1,6 @@
 use meili_snap::{json_string, snapshot};
 
-use crate::common::{GetAllDocumentsOptions, Server};
+use crate::common::{self, GetAllDocumentsOptions, Server};
 use crate::json;
 use crate::vector::generate_default_user_provided_documents;
 
@@ -136,12 +136,21 @@ async fn reset_embedder_documents() {
     let (documents, _code) = index
         .get_all_documents(GetAllDocumentsOptions { retrieve_vectors: true, ..Default::default() })
         .await;
+
+    // Make sure the previous settings indexer and the new settings indexer
+    // returns documents fields in the same order.
+    let documents = match documents {
+        common::Value(serde_json::Value::Object(mut map)) => {
+            map.values_mut().for_each(serde_json::Value::sort_all_objects);
+            common::Value(serde_json::Value::Object(map))
+        }
+        otherwise => otherwise,
+    };
+
     snapshot!(json_string!(documents), @r###"
     {
       "results": [
         {
-          "id": 0,
-          "name": "kefir",
           "_vectors": {
             "manual": {
               "embeddings": [
@@ -153,11 +162,11 @@ async fn reset_embedder_documents() {
               ],
               "regenerate": false
             }
-          }
+          },
+          "id": 0,
+          "name": "kefir"
         },
         {
-          "id": 1,
-          "name": "echo",
           "_vectors": {
             "manual": {
               "embeddings": [
@@ -169,11 +178,11 @@ async fn reset_embedder_documents() {
               ],
               "regenerate": false
             }
-          }
+          },
+          "id": 1,
+          "name": "echo"
         },
         {
-          "id": 2,
-          "name": "billou",
           "_vectors": {
             "manual": {
               "embeddings": [
@@ -190,11 +199,11 @@ async fn reset_embedder_documents() {
               ],
               "regenerate": false
             }
-          }
+          },
+          "id": 2,
+          "name": "billou"
         },
         {
-          "id": 3,
-          "name": "intel",
           "_vectors": {
             "manual": {
               "embeddings": [
@@ -206,11 +215,11 @@ async fn reset_embedder_documents() {
               ],
               "regenerate": false
             }
-          }
+          },
+          "id": 3,
+          "name": "intel"
         },
         {
-          "id": 4,
-          "name": "max",
           "_vectors": {
             "manual": {
               "embeddings": [
@@ -227,7 +236,9 @@ async fn reset_embedder_documents() {
               ],
               "regenerate": false
             }
-          }
+          },
+          "id": 4,
+          "name": "max"
         }
       ],
       "offset": 0,
@@ -251,7 +262,7 @@ async fn reset_embedder_documents() {
 
 #[actix_rt::test]
 async fn ollama_url_checks() {
-    let server = super::get_server_vector().await;
+    let server = Server::new().await;
     let index = server.index("doggo");
 
     let (response, code) = index
@@ -1058,4 +1069,56 @@ async fn composite_checks() {
       "finishedAt": "[date]"
     }
     "###);
+}
+
+// tests an issue where adding a binary quantized embedder, removing it, then adding a different embedder
+// that is **not** binary quantized causes an issue where the vector store expects the embedder to be using the hamming
+// distance (quantized) but got cosine (not quantized)
+#[actix_rt::test]
+async fn no_binary_quantization_memory() {
+    let server = Server::new().await;
+    let index = server.index("doggo");
+
+    let (response, code) = index
+        .update_settings(json!({
+          "embedders": { "manualbq": {
+            "source": "userProvided",
+            "dimensions": 3,
+            "binaryQuantized": true,
+          }},
+        }))
+        .await;
+    snapshot!(code, @"202 Accepted");
+    server.wait_task(response.uid()).await.succeeded();
+
+    let documents = json!([
+      {"id": 0, "name": "kefir", "_vectors": { "manualbq": [0, 0, 0], "manualnobq": [0, 0, 0] }},
+      {"id": 1, "name": "echo", "_vectors": { "manualbq": [1, 1, 1], "manualnobq": [0, 0, 0] }},
+    ]);
+    let (value, code) = index.add_documents(documents, None).await;
+    snapshot!(code, @"202 Accepted");
+    server.wait_task(value.uid()).await.succeeded();
+
+    let (response, code) = index
+        .update_settings(json!({
+          "embedders": { "manualbq": null },
+        }))
+        .await;
+    snapshot!(code, @"202 Accepted");
+    server.wait_task(response.uid()).await.succeeded();
+
+    let (response, code) = index
+        .update_settings(json!({
+          "embedders": { "manualnobq": {
+            "source": "userProvided",
+            "dimensions": 3,
+            "binaryQuantized": false,
+          }},
+        }))
+        .await;
+    snapshot!(code, @"202 Accepted");
+    server.wait_task(response.uid()).await.succeeded();
+
+    let (_value, code) = index.search_post(json!({"vector": [0, 0, 0], "hybrid": {"embedder": "manualnobq", "semanticRatio": 1.0}})).await;
+    snapshot!(code, @"200 OK");
 }

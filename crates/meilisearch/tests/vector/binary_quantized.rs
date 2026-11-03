@@ -338,25 +338,27 @@ async fn binary_quantize_clear_documents() {
 }
 
 #[actix_rt::test]
-async fn binary_quantize_change_backend() {
+async fn remove_binary_quantized_embedder() {
     let server = Server::new().await;
-    let index = server.unique_index();
-    server.set_features(json!({"vectorStoreSetting": true})).await;
-    let (response, code) = index
-        .update_settings(json!({
-          "vectorStore": "stable"
-        }))
-        .await;
-    snapshot!(code, @"202 Accepted");
-    server.wait_task(response.uid()).await.succeeded();
+    let index = server.index("doggo");
 
+    // 1. Insert documents without embeddings
+    let documents = json!([
+      {"id": 0, "name": "kefir", "_vectors": { "default": [1.0, 2.0, 3.0] }},
+      {"id": 1, "name": "echo", "_vectors": { "default": [-1.0, 0.5, -2.0] }},
+    ]);
+    let (value, code) = index.add_documents(documents, None).await;
+    snapshot!(code, @"202 Accepted");
+    server.wait_task(value.uid()).await.succeeded();
+
+    // 2. Set userProvided embedder with binaryQuantized
     let (response, code) = index
         .update_settings(json!({
           "embedders": {
-              "manual": {
+              "default": {
                   "source": "userProvided",
                   "dimensions": 3,
-                  "binaryQuantized": true,
+                  "binaryQuantized": true
               }
           },
         }))
@@ -364,163 +366,16 @@ async fn binary_quantize_change_backend() {
     snapshot!(code, @"202 Accepted");
     server.wait_task(response.uid()).await.succeeded();
 
-    let documents = json!([
-      {"id": 0, "name": "kefir", "_vectors": { "manual": [-1.2, -2.3, 3.2] }},
-      {"id": 1, "name": "echo", "_vectors": { "manual": [2.5, 1.5, -130] }},
-    ]);
-    let (value, code) = index.add_documents(documents, None).await;
-    snapshot!(code, @"202 Accepted");
-    server.wait_task(value.uid()).await.succeeded();
-
-    // Make sure the documents are binary quantized
-    let (documents, _code) = index
-        .get_all_documents(GetAllDocumentsOptions { retrieve_vectors: true, ..Default::default() })
-        .await;
-    snapshot!(json_string!(documents), @r###"
-    {
-      "results": [
-        {
-          "id": 0,
-          "name": "kefir",
-          "_vectors": {
-            "manual": {
-              "embeddings": [
-                [
-                  -1.0,
-                  -1.0,
-                  1.0
-                ]
-              ],
-              "regenerate": false
-            }
-          }
-        },
-        {
-          "id": 1,
-          "name": "echo",
-          "_vectors": {
-            "manual": {
-              "embeddings": [
-                [
-                  1.0,
-                  1.0,
-                  -1.0
-                ]
-              ],
-              "regenerate": false
-            }
-          }
-        }
-      ],
-      "offset": 0,
-      "limit": 20,
-      "total": 2
-    }
-    "###);
-
+    // 3. Remove the embedder by setting it to null
     let (response, code) = index
         .update_settings(json!({
-          "vectorStore": "experimental"
+          "embedders": {
+              "default": null
+          },
         }))
         .await;
     snapshot!(code, @"202 Accepted");
+    // BUG: this triggers an internal error.
+    // Once the bug is fixed this task should succeed.
     server.wait_task(response.uid()).await.succeeded();
-
-    let (documents, _code) = index
-        .get_all_documents(GetAllDocumentsOptions { retrieve_vectors: true, ..Default::default() })
-        .await;
-    snapshot!(json_string!(documents), @r###"
-    {
-      "results": [
-        {
-          "id": 0,
-          "name": "kefir",
-          "_vectors": {
-            "manual": {
-              "embeddings": [
-                [
-                  0.0,
-                  0.0,
-                  1.0
-                ]
-              ],
-              "regenerate": false
-            }
-          }
-        },
-        {
-          "id": 1,
-          "name": "echo",
-          "_vectors": {
-            "manual": {
-              "embeddings": [
-                [
-                  1.0,
-                  1.0,
-                  0.0
-                ]
-              ],
-              "regenerate": false
-            }
-          }
-        }
-      ],
-      "offset": 0,
-      "limit": 20,
-      "total": 2
-    }
-    "###);
-
-    let (response, code) = index
-        .update_settings(json!({
-          "vectorStore": "stable"
-        }))
-        .await;
-    snapshot!(code, @"202 Accepted");
-    server.wait_task(response.uid()).await.succeeded();
-
-    let (documents, _code) = index
-        .get_all_documents(GetAllDocumentsOptions { retrieve_vectors: true, ..Default::default() })
-        .await;
-    snapshot!(json_string!(documents), @r###"
-    {
-      "results": [
-        {
-          "id": 0,
-          "name": "kefir",
-          "_vectors": {
-            "manual": {
-              "embeddings": [
-                [
-                  -1.0,
-                  -1.0,
-                  1.0
-                ]
-              ],
-              "regenerate": false
-            }
-          }
-        },
-        {
-          "id": 1,
-          "name": "echo",
-          "_vectors": {
-            "manual": {
-              "embeddings": [
-                [
-                  1.0,
-                  1.0,
-                  -1.0
-                ]
-              ],
-              "regenerate": false
-            }
-          }
-        }
-      ],
-      "offset": 0,
-      "limit": 20,
-      "total": 2
-    }
-    "###);
 }

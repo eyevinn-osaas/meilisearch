@@ -10,10 +10,10 @@ use actix_http::StatusCode;
 #[allow(unused)]
 pub use index::GetAllDocumentsOptions;
 use meili_snap::json_string;
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 #[allow(unused)]
 pub use server::{default_settings, Server};
+use std::sync::LazyLock;
 use tokio::sync::OnceCell;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -156,6 +156,24 @@ impl From<Vec<Value>> for Value {
     }
 }
 
+pub trait IntoTaskUid {
+    fn uid(&self) -> u64;
+}
+
+impl IntoTaskUid for Value {
+    fn uid(&self) -> u64 {
+        self["taskUid"].as_u64().unwrap_or_else(|| {
+            panic!("Called `uid` on a Value that doesn't contain a taskUid: {self}")
+        })
+    }
+}
+
+impl IntoTaskUid for u64 {
+    fn uid(&self) -> u64 {
+        *self
+    }
+}
+
 #[macro_export]
 macro_rules! json {
     ($($json:tt)+) => {
@@ -181,7 +199,7 @@ macro_rules! test_post_get_search {
 }
 
 pub async fn shared_does_not_exists_index() -> &'static Index<'static, Shared> {
-    static INDEX: Lazy<Index<'static, Shared>> = Lazy::new(|| {
+    static INDEX: LazyLock<Index<'static, Shared>> = LazyLock::new(|| {
         let server = Server::new_shared();
         server._index("DOES_NOT_EXISTS").to_shared()
     });
@@ -202,7 +220,7 @@ pub async fn shared_empty_index() -> &'static Index<'static, Shared> {
         .await
 }
 
-pub static DOCUMENTS: Lazy<Value> = Lazy::new(|| {
+pub static DOCUMENTS: LazyLock<Value> = LazyLock::new(|| {
     json!([
         {
             "title": "Shazam!",
@@ -255,7 +273,7 @@ pub async fn shared_index_with_documents() -> &'static Index<'static, Shared> {
     }).await
 }
 
-pub static SCORE_DOCUMENTS: Lazy<Value> = Lazy::new(|| {
+pub static SCORE_DOCUMENTS: LazyLock<Value> = LazyLock::new(|| {
     json!([
         {
             "title": "Batman the dark knight returns: Part 1",
@@ -280,6 +298,40 @@ pub static SCORE_DOCUMENTS: Lazy<Value> = Lazy::new(|| {
     ])
 });
 
+#[cfg(feature = "enterprise")] // only used in sharding tests for now
+pub static C_EST_FRANÇAIS_DOCUMENTS: LazyLock<Value> = LazyLock::new(|| {
+    json!([
+        {
+            "id": "A",
+            "facette": "L'école"
+        },
+        {
+            "id": "B",
+            "facette": "L'avion"
+        },
+        {
+            "id": "C",
+            "facette": "L'aventure"
+        },
+        {
+            "id": "D",
+            "facette": "L'école"
+        },
+        {
+            "id": "E",
+            "facette": "L'école"
+        },
+        {
+            "id": "F",
+            "facette": "\"Lécole"
+        },
+        {
+            "id": "G",
+            "facette": "\"Lécole"
+        }
+    ])
+});
+
 pub async fn shared_index_with_score_documents() -> &'static Index<'static, Shared> {
     static INDEX: OnceCell<Index<'static, Shared>> = OnceCell::const_new();
     INDEX.get_or_init(|| async {
@@ -298,7 +350,7 @@ pub async fn shared_index_with_score_documents() -> &'static Index<'static, Shar
     }).await
 }
 
-pub static NESTED_DOCUMENTS: Lazy<Value> = Lazy::new(|| {
+pub static NESTED_DOCUMENTS: LazyLock<Value> = LazyLock::new(|| {
     json!([
         {
             "id": 852,
@@ -375,7 +427,7 @@ pub async fn shared_index_with_nested_documents() -> &'static Index<'static, Sha
     }).await
 }
 
-pub static FRUITS_DOCUMENTS: Lazy<Value> = Lazy::new(|| {
+pub static FRUITS_DOCUMENTS: LazyLock<Value> = LazyLock::new(|| {
     json!([
         {
             "name": "Exclusive sale: green apple",
@@ -403,7 +455,7 @@ pub static FRUITS_DOCUMENTS: Lazy<Value> = Lazy::new(|| {
     ])
 });
 
-pub static VECTOR_DOCUMENTS: Lazy<Value> = Lazy::new(|| {
+pub static VECTOR_DOCUMENTS: LazyLock<Value> = LazyLock::new(|| {
     json!([
       {
         "id": "A",
@@ -470,7 +522,7 @@ pub async fn shared_index_with_test_set() -> &'static Index<'static, Shared> {
         .await
 }
 
-pub static GEO_DOCUMENTS: Lazy<Value> = Lazy::new(|| {
+pub static GEO_DOCUMENTS: LazyLock<Value> = LazyLock::new(|| {
     json!([
         {
             "id": 1,
@@ -516,6 +568,13 @@ pub async fn shared_index_with_geo_documents() -> &'static Index<'static, Shared
 
             let (response, _code) = index
                 ._update_settings(
+                    json!({"filterableAttributes": ["_geo", "type"], "sortableAttributes": ["_geo"]}),
+                )
+                .await;
+            server.wait_task(response.uid()).await.succeeded();
+
+            let (response, _code) = index
+                ._update_settings(
                     json!({"filterableAttributes": ["_geo"], "sortableAttributes": ["_geo"]}),
                 )
                 .await;
@@ -539,6 +598,10 @@ pub async fn shared_index_geojson_documents() -> &'static Index<'static, Shared>
             server.wait_task(response.uid()).await.succeeded();
 
             let (response, _code) =
+                index._update_settings(json!({"filterableAttributes": ["_geojson", "name"]})).await;
+            server.wait_task(response.uid()).await.succeeded();
+
+            let (response, _code) =
                 index._update_settings(json!({"filterableAttributes": ["_geojson"]})).await;
             server.wait_task(response.uid()).await.succeeded();
             index
@@ -547,6 +610,11 @@ pub async fn shared_index_geojson_documents() -> &'static Index<'static, Shared>
 }
 
 pub async fn shared_index_for_fragments() -> Index<'static, Shared> {
+    shared_server_and_index_for_fragments().await.1
+}
+
+pub async fn shared_server_and_index_for_fragments(
+) -> (&'static Server<Shared>, Index<'static, Shared>) {
     static INDEX: OnceCell<(Server<Shared>, String)> = OnceCell::const_new();
     let (server, uid) = INDEX
         .get_or_init(|| async {
@@ -554,10 +622,10 @@ pub async fn shared_index_for_fragments() -> Index<'static, Shared> {
             (server.into_shared(), uid)
         })
         .await;
-    server._index(uid).to_shared()
+    (server, server._index(uid).to_shared())
 }
 
-async fn fragment_mock_server() -> String {
+pub async fn fragment_mock_server() -> String {
     let text_to_embedding: BTreeMap<_, _> = vec![
         ("kefir", [0.5, -0.5, 0.0]),
         ("intel", [1.0, 1.0, 0.0]),
@@ -597,7 +665,8 @@ pub async fn init_fragments_index() -> (Server<Owned>, String, crate::common::Va
     let server = Server::new().await;
     let index = server.unique_index();
 
-    let (_response, code) = server.set_features(json!({"multimodal": true})).await;
+    let (_response, code) =
+        server.set_features(json!({"multimodal": true, "renderRoute": true})).await;
     assert_eq!(code, StatusCode::OK);
 
     // Configure the index to use our mock embedder

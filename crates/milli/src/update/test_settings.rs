@@ -1,11 +1,13 @@
 use big_s::S;
 use heed::types::Bytes;
+use heed::RoTxn;
 use maplit::{btreemap, btreeset};
 use meili_snap::snapshot;
 
 use super::*;
 use crate::error::Error;
 use crate::index::tests::TempIndex;
+use crate::search::facet::IndexFilter;
 use crate::update::ClearDocuments;
 use crate::{db_snap, Criterion, Filter, SearchResult};
 
@@ -42,18 +44,18 @@ fn set_and_reset_searchable_fields() {
 
     // Check that the searchable field is correctly set to "name" only.
     let rtxn = index.read_txn().unwrap();
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
     // When we search for something that is not in
     // the searchable fields it must not return any document.
-    let result = index.search(&rtxn).query("23").execute().unwrap();
+    let result = index.search(&rtxn, &fields_ids_map).query("23").execute().unwrap();
     assert_eq!(result.documents_ids, Vec::<u32>::new());
 
     // When we search for something that is in the searchable fields
     // we must find the appropriate document.
-    let result = index.search(&rtxn).query(r#""kevin""#).execute().unwrap();
+    let result = index.search(&rtxn, &fields_ids_map).query(r#""kevin""#).execute().unwrap();
     let documents = index.documents(&rtxn, result.documents_ids).unwrap();
-    let fid_map = index.fields_ids_map(&rtxn).unwrap();
     assert_eq!(documents.len(), 1);
-    assert_eq!(documents[0].1.get(fid_map.id("name").unwrap()), Some(&br#""kevin""#[..]));
+    assert_eq!(documents[0].1.get(fields_ids_map.id("name").unwrap()), Some(&br#""kevin""#[..]));
     drop(rtxn);
 
     // We change the searchable fields to be the "name" field only.
@@ -78,16 +80,16 @@ fn set_and_reset_searchable_fields() {
 
     // Check that the searchable field have been reset and documents are found now.
     let rtxn = index.read_txn().unwrap();
-    let fid_map = index.fields_ids_map(&rtxn).unwrap();
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
     let user_defined_searchable_fields = index.user_defined_searchable_fields(&rtxn).unwrap();
     snapshot!(format!("{user_defined_searchable_fields:?}"), @"None");
     // the searchable fields should contain all the fields
-    let searchable_fields = index.searchable_fields(&rtxn).unwrap();
+    let searchable_fields = index.searchable_fields(&rtxn, &fields_ids_map).unwrap();
     snapshot!(format!("{searchable_fields:?}"), @r###"["id", "name", "age"]"###);
-    let result = index.search(&rtxn).query("23").execute().unwrap();
+    let result = index.search(&rtxn, &fields_ids_map).query("23").execute().unwrap();
     assert_eq!(result.documents_ids.len(), 1);
     let documents = index.documents(&rtxn, result.documents_ids).unwrap();
-    assert_eq!(documents[0].1.get(fid_map.id("name").unwrap()), Some(&br#""kevin""#[..]));
+    assert_eq!(documents[0].1.get(fields_ids_map.id("name").unwrap()), Some(&br#""kevin""#[..]));
 }
 
 #[test]
@@ -106,9 +108,11 @@ fn mixup_searchable_with_displayed_fields() {
             ]),
         )
         .unwrap();
+    wtxn.commit().unwrap();
 
-    // In the same transaction we change the displayed fields to be only the "age".
+    // We change the displayed fields to be only the "age".
     // We also change the searchable fields to be the "name" field only.
+    let mut wtxn = index.write_txn().unwrap();
     index
         .update_settings_using_wtxn(&mut wtxn, |settings| {
             settings.set_displayed_fields(vec!["age".into()]);
@@ -170,6 +174,9 @@ fn set_and_reset_displayed_field() {
             ]),
         )
         .unwrap();
+    wtxn.commit().unwrap();
+
+    let mut wtxn = index.write_txn().unwrap();
     index
         .update_settings_using_wtxn(&mut wtxn, |settings| {
             settings.set_displayed_fields(vec!["age".into()]);
@@ -337,11 +344,13 @@ fn set_asc_desc_field() {
 
     // Run an empty query just to ensure that the search results are ordered.
     let rtxn = index.read_txn().unwrap();
-    let SearchResult { documents_ids, .. } = index.search(&rtxn).execute().unwrap();
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
+    let SearchResult { documents_ids, .. } =
+        index.search(&rtxn, &fields_ids_map).execute().unwrap();
     let documents = index.documents(&rtxn, documents_ids).unwrap();
 
     // Fetch the documents "age" field in the ordre in which the documents appear.
-    let age_field_id = index.fields_ids_map(&rtxn).unwrap().id("age").unwrap();
+    let age_field_id = fields_ids_map.id("age").unwrap();
     let iter = documents.into_iter().map(|(_, doc)| {
         let bytes = doc.get(age_field_id).unwrap();
         let string = std::str::from_utf8(bytes).unwrap();
@@ -379,7 +388,9 @@ fn set_distinct_field() {
 
     // Run an empty query just to ensure that the search results are ordered.
     let rtxn = index.read_txn().unwrap();
-    let SearchResult { documents_ids, .. } = index.search(&rtxn).execute().unwrap();
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
+    let SearchResult { documents_ids, .. } =
+        index.search(&rtxn, &fields_ids_map).execute().unwrap();
 
     // There must be at least one document with a 34 as the age.
     assert_eq!(documents_ids.len(), 3);
@@ -413,7 +424,9 @@ fn set_nested_distinct_field() {
 
     // Run an empty query just to ensure that the search results are ordered.
     let rtxn = index.read_txn().unwrap();
-    let SearchResult { documents_ids, .. } = index.search(&rtxn).execute().unwrap();
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
+    let SearchResult { documents_ids, .. } =
+        index.search(&rtxn, &fields_ids_map).execute().unwrap();
 
     // There must be at least one document with a 34 as the age.
     assert_eq!(documents_ids.len(), 3);
@@ -455,6 +468,9 @@ fn set_and_reset_stop_words() {
         )
         .unwrap();
 
+    wtxn.commit().unwrap();
+
+    let mut wtxn = index.write_txn().unwrap();
     // In the same transaction we provide some stop_words
     let set = btreeset! { "i".to_string(), "the".to_string(), "are".to_string() };
     index
@@ -467,6 +483,7 @@ fn set_and_reset_stop_words() {
 
     // Ensure stop_words are effectively stored
     let rtxn = index.read_txn().unwrap();
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
     let stop_words = index.stop_words(&rtxn).unwrap();
     assert!(stop_words.is_some()); // at this point the index should return something
 
@@ -476,16 +493,16 @@ fn set_and_reset_stop_words() {
 
     // when we search for something that is a non prefix stop_words it should be ignored
     // thus we should get a placeholder search (all the results = 3)
-    let result = index.search(&rtxn).query("the ").execute().unwrap();
+    let result = index.search(&rtxn, &fields_ids_map).query("the ").execute().unwrap();
     assert_eq!(result.documents_ids.len(), 3);
-    let result = index.search(&rtxn).query("i ").execute().unwrap();
+    let result = index.search(&rtxn, &fields_ids_map).query("i ").execute().unwrap();
     assert_eq!(result.documents_ids.len(), 3);
-    let result = index.search(&rtxn).query("are ").execute().unwrap();
+    let result = index.search(&rtxn, &fields_ids_map).query("are ").execute().unwrap();
     assert_eq!(result.documents_ids.len(), 3);
 
-    let result = index.search(&rtxn).query("dog").execute().unwrap();
+    let result = index.search(&rtxn, &fields_ids_map).query("dog").execute().unwrap();
     assert_eq!(result.documents_ids.len(), 2); // we have two maxims talking about doggos
-    let result = index.search(&rtxn).query("benoît").execute().unwrap();
+    let result = index.search(&rtxn, &fields_ids_map).query("benoît").execute().unwrap();
     assert_eq!(result.documents_ids.len(), 1); // there is one benoit in our data
 
     // now we'll reset the stop_words and ensure it's None
@@ -496,22 +513,110 @@ fn set_and_reset_stop_words() {
         .unwrap();
 
     let rtxn = index.read_txn().unwrap();
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
     let stop_words = index.stop_words(&rtxn).unwrap();
     assert!(stop_words.is_none());
 
     // now we can search for the stop words
-    let result = index.search(&rtxn).query("the").execute().unwrap();
+    let result = index.search(&rtxn, &fields_ids_map).query("the").execute().unwrap();
     assert_eq!(result.documents_ids.len(), 2);
-    let result = index.search(&rtxn).query("i").execute().unwrap();
+    let result = index.search(&rtxn, &fields_ids_map).query("i").execute().unwrap();
     assert_eq!(result.documents_ids.len(), 1);
-    let result = index.search(&rtxn).query("are").execute().unwrap();
+    let result = index.search(&rtxn, &fields_ids_map).query("are").execute().unwrap();
     assert_eq!(result.documents_ids.len(), 2);
 
     // the rest of the search is still not impacted
-    let result = index.search(&rtxn).query("dog").execute().unwrap();
+    let result = index.search(&rtxn, &fields_ids_map).query("dog").execute().unwrap();
     assert_eq!(result.documents_ids.len(), 2); // we have two maxims talking about doggos
-    let result = index.search(&rtxn).query("benoît").execute().unwrap();
+    let result = index.search(&rtxn, &fields_ids_map).query("benoît").execute().unwrap();
     assert_eq!(result.documents_ids.len(), 1); // there is one benoit in our data
+}
+
+#[test]
+fn stop_words_change_updates_word_count_of_every_document() {
+    // Related to https://github.com/meilisearch/meilisearch/issues/6600
+    let index = TempIndex::new();
+
+    let mut wtxn = index.write_txn().unwrap();
+    index
+        .add_documents_using_wtxn(
+            &mut wtxn,
+            documents!([
+                { "id": 0, "name": "kevin", "age": 23, "maxim": "I love dogs" },
+                { "id": 1, "name": "kevina", "age": 21, "maxim": "Doggos are the best" },
+                { "id": 2, "name": "benoit", "age": 34, "maxim": "The crepes are really good" },
+            ]),
+        )
+        .unwrap();
+
+    wtxn.commit().unwrap();
+
+    let mut wtxn = index.write_txn().unwrap();
+    let set = btreeset! { "the".to_string(), "are".to_string() };
+    index
+        .update_settings_using_wtxn(&mut wtxn, |settings| {
+            settings.set_stop_words(set.clone());
+        })
+        .unwrap();
+
+    wtxn.commit().unwrap();
+
+    // Ensure stop_words are effectively stored
+    let rtxn = index.read_txn().unwrap();
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
+    let stop_words = index.stop_words(&rtxn).unwrap();
+    assert!(stop_words.is_some()); // at this point the index should return something
+
+    let stop_words = stop_words.unwrap();
+    let expected = fst::Set::from_iter(&set).unwrap();
+    assert_eq!(stop_words.as_fst().as_bytes(), expected.as_fst().as_bytes());
+
+    let fid_word_count = index.field_id_word_count_docids;
+    let maxim_fid = fields_ids_map.id("maxim").unwrap();
+
+    let maxim_counts = |rtxn: &RoTxn| {
+        let mut counts: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        for result in fid_word_count.iter(rtxn).unwrap() {
+            let ((fid, count), bitmap) = result.unwrap();
+            if fid == maxim_fid {
+                for docid in &bitmap {
+                    counts.entry(docid).or_default().push(count);
+                }
+            }
+        }
+        counts
+    };
+
+    let counts = maxim_counts(&rtxn);
+
+    // Each document is recorded exactly once and that, the last document gets a count too
+    assert_eq!(counts[&0], vec![3]); // I love dogs
+    assert_eq!(counts[&1], vec![2]); // Doggos best
+    assert_eq!(counts[&2], vec![4]); // The crepes really good - last document per thread
+
+    let mut wtxn = index.write_txn().unwrap();
+    let set = btreeset! { "I".to_string(), "are".to_string() };
+    // Second change stop words, reindexing updates `field_id_word_count_docids`
+    index
+        .update_settings_using_wtxn(&mut wtxn, |settings| {
+            settings.set_stop_words(set.clone());
+        })
+        .unwrap();
+    wtxn.commit().unwrap();
+
+    let rtxn = index.read_txn().unwrap();
+    let stop_words = index.stop_words(&rtxn).unwrap();
+    assert!(stop_words.is_some());
+
+    let stop_words = stop_words.unwrap();
+    let expected = fst::Set::from_iter(&set).unwrap();
+    assert_eq!(stop_words.as_fst().as_bytes(), expected.as_fst().as_bytes());
+
+    let counts = maxim_counts(&rtxn);
+
+    assert_eq!(counts[&0], vec![2]); // love dogs
+    assert_eq!(counts[&1], vec![3]); // Doggos the best
+    assert_eq!(counts[&2], vec![4]); // The crepes really good - last document per thread
 }
 
 #[test]
@@ -530,8 +635,10 @@ fn set_and_reset_synonyms() {
             ]),
         )
         .unwrap();
+    wtxn.commit().unwrap();
 
     // In the same transaction provide some synonyms
+    let mut wtxn = index.write_txn().unwrap();
     index
         .update_settings_using_wtxn(&mut wtxn, |settings| {
             settings.set_synonyms(btreemap! {
@@ -545,15 +652,16 @@ fn set_and_reset_synonyms() {
 
     // Ensure synonyms are effectively stored
     let rtxn = index.read_txn().unwrap();
-    let synonyms = index.synonyms(&rtxn).unwrap();
-    assert!(!synonyms.is_empty()); // at this point the index should return something
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
+    let synonyms = index.synonyms.iter(&rtxn).unwrap();
+    assert_eq!(synonyms.count(), 3); // at this point the index should return something
 
     // Check that we can use synonyms
-    let result = index.search(&rtxn).query("blini").execute().unwrap();
+    let result = index.search(&rtxn, &fields_ids_map).query("blini").execute().unwrap();
     assert_eq!(result.documents_ids.len(), 1);
-    let result = index.search(&rtxn).query("super like").execute().unwrap();
+    let result = index.search(&rtxn, &fields_ids_map).query("super like").execute().unwrap();
     assert_eq!(result.documents_ids.len(), 1);
-    let result = index.search(&rtxn).query("puppies").execute().unwrap();
+    let result = index.search(&rtxn, &fields_ids_map).query("puppies").execute().unwrap();
     assert_eq!(result.documents_ids.len(), 2);
 
     // Reset the synonyms
@@ -565,15 +673,15 @@ fn set_and_reset_synonyms() {
 
     // Ensure synonyms are reset
     let rtxn = index.read_txn().unwrap();
-    let synonyms = index.synonyms(&rtxn).unwrap();
-    assert!(synonyms.is_empty());
+    let mut synonyms = index.synonyms.iter(&rtxn).unwrap();
+    assert!(synonyms.next().is_none());
 
     // Check that synonyms are no longer work
-    let result = index.search(&rtxn).query("blini").execute().unwrap();
+    let result = index.search(&rtxn, &fields_ids_map).query("blini").execute().unwrap();
     assert!(result.documents_ids.is_empty());
-    let result = index.search(&rtxn).query("super like").execute().unwrap();
+    let result = index.search(&rtxn, &fields_ids_map).query("super like").execute().unwrap();
     assert!(result.documents_ids.is_empty());
-    let result = index.search(&rtxn).query("puppies").execute().unwrap();
+    let result = index.search(&rtxn, &fields_ids_map).query("puppies").execute().unwrap();
     assert!(result.documents_ids.is_empty());
 }
 
@@ -592,8 +700,10 @@ fn thai_synonyms() {
             ]),
         )
         .unwrap();
+    wtxn.commit().unwrap();
 
     // In the same transaction provide some synonyms
+    let mut wtxn = index.write_txn().unwrap();
     index
         .update_settings_using_wtxn(&mut wtxn, |settings| {
             settings.set_synonyms(btreemap! {
@@ -605,11 +715,12 @@ fn thai_synonyms() {
 
     // Ensure synonyms are effectively stored
     let rtxn = index.read_txn().unwrap();
-    let synonyms = index.synonyms(&rtxn).unwrap();
-    assert!(!synonyms.is_empty()); // at this point the index should return something
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
+    let synonyms = index.synonyms.iter(&rtxn).unwrap();
+    assert_eq!(synonyms.count(), 1); // at this point the index should return something
 
     // Check that we can use synonyms
-    let result = index.search(&rtxn).query("japanese").execute().unwrap();
+    let result = index.search(&rtxn, &fields_ids_map).query("japanese").execute().unwrap();
     assert_eq!(result.documents_ids.len(), 2);
 }
 
@@ -664,8 +775,9 @@ fn setting_not_filterable_cant_filter() {
         .unwrap();
 
     let rtxn = index.read_txn().unwrap();
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
     let filter = Filter::from_str("toto = 32").unwrap().unwrap();
-    let _ = filter.evaluate(&rtxn, &index).unwrap_err();
+    let _ = IndexFilter::from(filter).evaluate(&rtxn, &index, &fields_ids_map).unwrap_err();
 }
 
 #[test]
@@ -766,7 +878,9 @@ fn setting_impact_relevancy() {
     ])).unwrap();
 
     let rtxn = index.read_txn().unwrap();
-    let SearchResult { documents_ids, .. } = index.search(&rtxn).query("S").execute().unwrap();
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
+    let SearchResult { documents_ids, .. } =
+        index.search(&rtxn, &fields_ids_map).query("S").execute().unwrap();
     let first_id = documents_ids[0];
     let documents = index.documents(&rtxn, documents_ids).unwrap();
     let (_, content) = documents.iter().find(|(id, _)| *id == first_id).unwrap();
@@ -867,6 +981,7 @@ fn test_correct_settings_init() {
                 displayed_fields,
                 filterable_fields,
                 sortable_fields,
+                foreign_keys,
                 criteria,
                 stop_words,
                 non_separator_tokens,
@@ -891,12 +1006,12 @@ fn test_correct_settings_init() {
                 facet_search,
                 disable_on_numbers,
                 chat,
-                vector_store,
             } = settings;
             assert!(matches!(searchable_fields, Setting::NotSet));
             assert!(matches!(displayed_fields, Setting::NotSet));
             assert!(matches!(filterable_fields, Setting::NotSet));
             assert!(matches!(sortable_fields, Setting::NotSet));
+            assert!(matches!(foreign_keys, Setting::NotSet));
             assert!(matches!(criteria, Setting::NotSet));
             assert!(matches!(stop_words, Setting::NotSet));
             assert!(matches!(non_separator_tokens, Setting::NotSet));
@@ -921,7 +1036,6 @@ fn test_correct_settings_init() {
             assert!(matches!(facet_search, Setting::NotSet));
             assert!(matches!(disable_on_numbers, Setting::NotSet));
             assert!(matches!(chat, Setting::NotSet));
-            assert!(matches!(vector_store, Setting::NotSet));
         })
         .unwrap();
 }

@@ -28,7 +28,7 @@ use tracing_subscriber::Layer;
 
 #[cfg(not(windows))]
 #[global_allocator]
-static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 fn default_log_route_layer() -> LogRouteType {
     None.with_filter(tracing_subscriber::filter::Targets::new().with_target("", LevelFilter::OFF))
@@ -159,7 +159,9 @@ async fn run_http(
     let personalization_service = Data::new(
         opt.experimental_personalization_api_key
             .clone()
-            .map(PersonalizationService::cohere)
+            .map(|api_key| {
+                PersonalizationService::cohere(api_key, index_scheduler.ip_policy().clone())
+            })
             .unwrap_or_else(PersonalizationService::disabled),
     );
     let search_queue = SearchQueue::new(

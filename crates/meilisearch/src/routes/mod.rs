@@ -1,12 +1,16 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 
 use actix_web::web::Data;
 use actix_web::{web, HttpRequest, HttpResponse};
+use deserr::actix_web::AwebQueryParameter;
 use export::Export;
 use index_scheduler::IndexScheduler;
 use meilisearch_auth::AuthController;
 use meilisearch_types::batch_view::BatchView;
 use meilisearch_types::batches::BatchStats;
+use meilisearch_types::deserr::query_params::Param;
+use meilisearch_types::deserr::DeserrQueryParamError;
 use meilisearch_types::error::{Code, ErrorType, ResponseError};
 use meilisearch_types::index_uid::IndexUid;
 use meilisearch_types::keys::CreateApiKey;
@@ -23,7 +27,7 @@ use meilisearch_types::tasks::{Kind, Status, Task, TaskId};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tracing::debug;
-use utoipa::{OpenApi, ToSchema};
+use utoipa::ToSchema;
 
 use self::api_key::KeyView;
 use self::indexes::documents::BrowseQuery;
@@ -37,9 +41,11 @@ use crate::milli::progress::{ProgressStepView, ProgressView};
 use crate::routes::batches::AllBatches;
 use crate::routes::features::RuntimeTogglableFeatures;
 use crate::routes::indexes::documents::{DocumentDeletionByFilter, DocumentEditionByFunction};
-use crate::routes::indexes::IndexView;
+use crate::routes::indexes::{
+    GetIndexStatsParams, IndexView, ListFields, ListFieldsFilter, Size, SizeFormat,
+};
 use crate::routes::multi_search::SearchResults;
-use crate::routes::network::{Network, Remote};
+use crate::routes::network::{Network, Remote, Shard};
 use crate::routes::swap_indexes::SwapIndexesPayload;
 use crate::routes::webhooks::{
     WebhookResults, WebhookSettings, WebhookWithMetadataRedactedAuthorization,
@@ -50,7 +56,6 @@ use crate::search::{
     INCLUDE_METADATA_HEADER,
 };
 use crate::search_queue::SearchQueue;
-use crate::Opt;
 
 const PAGINATION_DEFAULT_LIMIT: usize = 20;
 const PAGINATION_DEFAULT_LIMIT_FN: fn() -> usize = || 20;
@@ -59,16 +64,21 @@ mod api_key;
 pub mod batches;
 pub mod chats;
 mod dump;
+mod dynamic_search_rules;
 mod export;
 mod export_analytics;
 pub mod features;
 pub mod indexes;
 mod logs;
+mod mcp;
+mod mcp_analytics;
 mod metrics;
 mod multi_search;
 mod multi_search_analytics;
 pub mod network;
 mod open_api_utils;
+pub mod render;
+mod render_analytics;
 mod snapshot;
 mod swap_indexes;
 pub mod tasks;
@@ -76,118 +86,48 @@ pub mod tasks;
 mod tasks_test;
 mod webhooks;
 
-#[derive(OpenApi)]
-#[openapi(
-    nest(
-        (path = "/tasks", api = tasks::TaskApi),
-        (path = "/batches", api = batches::BatchesApi),
-        (path = "/indexes", api = indexes::IndexesApi),
+#[routes::routes(
+    routes(
+        "/health" => get(get_health),
+        "/version" => get(get_version),
+        "/stats" => get(get_stats),
+        "/chats" => sub(chats::ChatsApi),
+        "/mcp" => sub(mcp::McpApi),
+        "/tasks" => sub(tasks::TaskApi),
+        "/batches"=>sub(batches::BatchesApi),
+        "/indexes" => sub(indexes::IndexesApi),
         // We must stop the search path here because the rest must be configured by each route individually
-        (path = "/indexes", api = indexes::search::SearchApi),
-        (path = "/snapshots", api = snapshot::SnapshotApi),
-        (path = "/dumps", api = dump::DumpApi),
-        (path = "/keys", api = api_key::ApiKeyApi),
-        (path = "/metrics", api = metrics::MetricApi),
-        (path = "/logs", api = logs::LogsApi),
-        (path = "/multi-search", api = multi_search::MultiSearchApi),
-        (path = "/swap-indexes", api = swap_indexes::SwapIndexesApi),
-        (path = "/experimental-features", api = features::ExperimentalFeaturesApi),
-        (path = "/export", api = export::ExportApi),
-        (path = "/network", api = network::NetworkApi),
-        (path = "/webhooks", api = webhooks::WebhooksApi),
+        "/snapshots"=> sub(snapshot::SnapshotApi),
+        "/dumps"=> sub(dump::DumpApi),
+        "/keys"=> sub(api_key::ApiKeyApi),
+        "/metrics"=> sub(metrics::MetricApi),
+        "/logs"=> sub(logs::LogsApi),
+        "/multi-search"=> sub(multi_search::MultiSearchApi),
+        "/swap-indexes"=> sub(swap_indexes::SwapIndexesApi),
+        "/experimental-features"=> sub(features::ExperimentalFeaturesApi),
+        "/export"=> sub(export::ExportApi),
+        "/network"=> sub(network::NetworkApi),
+        "/webhooks"=> sub(webhooks::WebhooksApi),
+        "/dynamic-search-rules"=> sub(dynamic_search_rules::DynamicSearchRulesApi),
+        "/render-template" => sub(render::RenderApi),
     ),
-    paths(get_health, get_version, get_stats),
+    tag = "Root",
     tags(
         (name = "Stats", description = "Stats gives extended information and metrics about indexes and the Meilisearch database."),
         (name = "Health", description = "The health check endpoint enables you to periodically test the health of your Meilisearch instance."),
         (name = "Version", description = "Returns the version of the running Meilisearch instance."),
+        (name = "Backups", description = "Meilisearch offers two types of backups: snapshots and dumps. Snapshots are mainly intended as a safeguard, while dumps are useful when migrating Meilisearch."),
+        (name = "Export", description = "Export documents and settings from this instance to a remote Meilisearch server."),
+        (name = "Async task management", description = "Routes for listing and managing batches and tasks (asynchronous operations)."),
     ),
     modifiers(&OpenApiAuth),
     servers((
-        url = "/",
-        description = "Local server",
+        url = "http://localhost:7700",
+        description = "Local server.",
     )),
-    components(schemas(PaginationView<KeyView>, PaginationView<IndexView>, IndexView, DocumentDeletionByFilter, AllBatches, BatchStats, ProgressStepView, ProgressView, BatchView, RuntimeTogglableFeatures, SwapIndexesPayload, DocumentEditionByFunction, MergeFacets, FederationOptions, SearchQueryWithIndex, Federation, FederatedSearch, FederatedSearchResult, SearchResults, SearchResultWithIndex, SimilarQuery, SimilarResult, PaginationView<serde_json::Value>, BrowseQuery, UpdateIndexRequest, IndexUid, IndexCreateRequest, KeyView, Action, CreateApiKey, UpdateStderrLogs, LogMode, GetLogs, IndexStats, Stats, HealthStatus, HealthResponse, VersionResponse, Code, ErrorType, AllTasks, TaskView, Status, DetailsView, ResponseError, Settings<Unchecked>, Settings<Checked>, TypoSettings, MinWordSizeTyposSetting, FacetingSettings, PaginationSettings, SummarizedTaskView, Kind, Network, Remote, FilterableAttributesRule, FilterableAttributesPatterns, AttributePatterns, FilterableAttributesFeatures, FilterFeatures, Export, WebhookSettings, WebhookResults, WebhookWithMetadataRedactedAuthorization, meilisearch_types::milli::vector::VectorStoreBackend))
+    components(schemas(PaginationView<KeyView>, PaginationView<IndexView>, IndexView, DocumentDeletionByFilter, AllBatches, BatchStats, ProgressStepView, ProgressView, BatchView, RuntimeTogglableFeatures, SwapIndexesPayload, DocumentEditionByFunction, MergeFacets, FederationOptions, SearchQueryWithIndex, Federation, FederatedSearch, FederatedSearchResult, SearchResults, SearchResultWithIndex, SimilarQuery, SimilarResult, PaginationView<serde_json::Value>, BrowseQuery, UpdateIndexRequest, IndexUid, IndexCreateRequest, KeyView, Action, CreateApiKey, UpdateStderrLogs, LogMode, GetLogs, IndexStats, Stats, HealthStatus, HealthResponse, VersionResponse, Code, ErrorType, AllTasks, TaskView, Status, DetailsView, ResponseError, Settings<Unchecked>, Settings<Checked>, TypoSettings, MinWordSizeTyposSetting, FacetingSettings, PaginationSettings, SummarizedTaskView, Kind, Network, Remote, Shard, FilterableAttributesRule, FilterableAttributesPatterns, AttributePatterns, FilterableAttributesFeatures, FilterFeatures, Export, WebhookSettings, WebhookResults, WebhookWithMetadataRedactedAuthorization, ListFields, ListFieldsFilter, SizeFormat))
 )]
 pub struct MeilisearchApi;
-
-pub fn configure(cfg: &mut web::ServiceConfig) {
-    cfg.service(web::scope("/tasks").configure(tasks::configure))
-        .service(web::scope("/batches").configure(batches::configure))
-        .service(web::resource("/health").route(web::get().to(get_health)))
-        .service(web::scope("/logs").configure(logs::configure))
-        .service(web::scope("/keys").configure(api_key::configure))
-        .service(web::scope("/dumps").configure(dump::configure))
-        .service(web::scope("/snapshots").configure(snapshot::configure))
-        .service(web::resource("/stats").route(web::get().to(get_stats)))
-        .service(web::resource("/version").route(web::get().to(get_version)))
-        .service(web::scope("/indexes").configure(indexes::configure))
-        .service(web::scope("/multi-search").configure(multi_search::configure))
-        .service(web::scope("/swap-indexes").configure(swap_indexes::configure))
-        .service(web::scope("/metrics").configure(metrics::configure))
-        .service(web::scope("/experimental-features").configure(features::configure))
-        .service(web::scope("/network").configure(network::configure))
-        .service(web::scope("/export").configure(export::configure))
-        .service(web::scope("/chats").configure(chats::configure))
-        .service(web::scope("/webhooks").configure(webhooks::configure));
-
-    #[cfg(feature = "swagger")]
-    {
-        use utoipa_scalar::{Scalar, Servable as ScalarServable};
-        let openapi = MeilisearchApi::openapi();
-        cfg.service(Scalar::with_url("/scalar", openapi.clone()));
-    }
-}
-
-pub fn get_task_id(req: &HttpRequest, opt: &Opt) -> Result<Option<TaskId>, ResponseError> {
-    if !opt.experimental_replication_parameters {
-        return Ok(None);
-    }
-    let task_id = req
-        .headers()
-        .get("TaskId")
-        .map(|header| {
-            header.to_str().map_err(|e| {
-                ResponseError::from_msg(
-                    format!("TaskId is not a valid utf-8 string: {e}"),
-                    Code::BadRequest,
-                )
-            })
-        })
-        .transpose()?
-        .map(|s| {
-            s.parse::<TaskId>().map_err(|e| {
-                ResponseError::from_msg(
-                    format!(
-                        "Could not parse the TaskId as a {}: {e}",
-                        std::any::type_name::<TaskId>(),
-                    ),
-                    Code::BadRequest,
-                )
-            })
-        })
-        .transpose()?;
-    Ok(task_id)
-}
-
-pub fn is_dry_run(req: &HttpRequest, opt: &Opt) -> Result<bool, ResponseError> {
-    if !opt.experimental_replication_parameters {
-        return Ok(false);
-    }
-    Ok(req
-        .headers()
-        .get("DryRun")
-        .map(|header| {
-            header.to_str().map_err(|e| {
-                ResponseError::from_msg(
-                    format!("DryRun is not a valid utf-8 string: {e}"),
-                    Code::BadRequest,
-                )
-            })
-        })
-        .transpose()?
-        .is_some_and(|s| s.to_lowercase() == "true"))
-}
 
 /// Parse the `Meili-Include-Metadata` header from an HTTP request.
 ///
@@ -206,26 +146,25 @@ pub fn parse_include_metadata_header(req: &HttpRequest) -> bool {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SummarizedTaskView {
-    /// Unique sequential identifier of the task
+    /// Unique sequential identifier of the task.
     #[schema(value_type = u32)]
     pub task_uid: TaskId,
-    /// Unique identifier of the targeted index. Null for global tasks
+    /// Unique identifier of the targeted index. Null for global tasks.
     pub index_uid: Option<String>,
-    /// Status of the task. Possible values are enqueued, processing,
-    /// succeeded, failed, and canceled
+    /// Status of the task. Possible values are `enqueued`, `processing`,
+    /// `succeeded`, `failed`, and `canceled`.
     pub status: Status,
-    /// Type of operation performed by the task
+    /// Type of operation performed by the task.
     #[serde(rename = "type")]
     pub kind: Kind,
-    /// Date and time when the task was enqueued
+    /// Date and time when the task was enqueued.
     #[serde(
         serialize_with = "time::serde::rfc3339::serialize",
         deserialize_with = "time::serde::rfc3339::deserialize"
     )]
     pub enqueued_at: OffsetDateTime,
-    /// Custom metadata string that was attached to this task when it was
-    /// created. This can be used to associate tasks with external systems or
-    /// add application-specific information.
+    /// Custom metadata attached to this task at creation. Use it to associate
+    /// tasks with external systems or add application-specific information.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_metadata: Option<String>,
 }
@@ -248,22 +187,39 @@ pub struct Pagination {
     pub limit: usize,
 }
 
-/// Paginated response wrapper
-#[derive(Debug, Clone, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[schema(rename_all = "camelCase")]
 pub struct PaginationView<T> {
-    /// Array of items for the current page
+    /// Items for the current page.
     pub results: Vec<T>,
-    /// Number of items skipped
+    /// Number of items skipped.
     pub offset: usize,
-    /// Maximum number of items returned
+    /// Maximum number of items returned.
     pub limit: usize,
-    /// Total number of items matching the query
+    /// Total number of items matching the query.
     pub total: usize,
 }
 
 impl Pagination {
+    pub fn empty(self) -> PaginationView<()> {
+        self.format_with(0, Default::default())
+    }
+
+    pub fn try_auto_paginate_sized<T, E>(
+        self,
+        content: impl IntoIterator<Item = Result<T, E>> + ExactSizeIterator,
+    ) -> Result<PaginationView<T>, E>
+    where
+        T: Serialize,
+    {
+        let total = content.len();
+        let content: Result<Vec<_>, _> =
+            content.into_iter().skip(self.offset).take(self.limit).collect();
+        let content = content?;
+        Ok(self.format_with(total, content))
+    }
+
     /// Given the full data to paginate, returns the selected section.
     pub fn auto_paginate_sized<T>(
         self,
@@ -275,6 +231,25 @@ impl Pagination {
         let total = content.len();
         let content: Vec<_> = content.into_iter().skip(self.offset).take(self.limit).collect();
         self.format_with(total, content)
+    }
+
+    pub fn auto_paginate_counting<T, I>(self, content: I) -> PaginationView<T>
+    where
+        I: IntoIterator<Item = T>,
+        T: Serialize,
+    {
+        let mut total = 0;
+        let mut results = Vec::with_capacity(self.limit);
+
+        for item in content {
+            if total >= self.offset && results.len() < self.limit {
+                results.push(item);
+            }
+
+            total += 1;
+        }
+
+        self.format_with(total, results)
     }
 
     /// Given an iterator and the total number of elements, returns the
@@ -418,9 +393,9 @@ pub async fn running() -> HttpResponse {
 #[serde(rename_all = "camelCase")]
 pub struct Stats {
     /// Total disk space used by the database in bytes
-    pub database_size: u64,
+    pub database_size: Size,
     /// Actual size of the data in the database in bytes
-    pub used_database_size: u64,
+    pub used_database_size: Size,
     /// Date of the last update in RFC 3339 format. Null if no update has been
     /// processed
     #[serde(serialize_with = "time::serde::rfc3339::option::serialize")]
@@ -430,16 +405,15 @@ pub struct Stats {
     pub indexes: BTreeMap<String, indexes::IndexStats>,
 }
 
-/// Get stats of all indexes.
+/// Get stats of all indexes
 ///
-/// Get stats of all indexes.
-#[utoipa::path(
-    get,
-    path = "/stats",
-    tag = "Stats",
+/// Return statistics for the Meilisearch instance and for each index. Includes database size, last update time, document counts, and indexing status per index.
+#[routes::path(
+    override_tag = "Stats",
     security(("Bearer" = ["stats.get", "stats.*", "*"])),
+    params(GetIndexStatsParams),
     responses(
-        (status = 200, description = "The stats of the instance", body = Stats, content_type = "application/json", example = json!(
+        (status = 200, description = "The stats of the instance.", body = Stats, content_type = "application/json", example = json!(
             {
                 "databaseSize": 567,
                 "usedDatabaseSize": 456,
@@ -447,6 +421,8 @@ pub struct Stats {
                 "indexes": {
                     "movies": {
                         "numberOfDocuments": 10,
+                        "indexSize": 1572864,
+                        "usedIndexSize": 524288,
                         "rawDocumentDbSize": 100,
                         "maxDocumentSize": 16,
                         "avgDocumentSize": 10,
@@ -459,7 +435,7 @@ pub struct Stats {
                 }
             }
         )),
-        (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "The Authorization header is missing. It must use the bearer authorization method.",
                 "code": "missing_authorization_header",
@@ -472,10 +448,13 @@ pub struct Stats {
 async fn get_stats(
     index_scheduler: GuardedData<ActionPolicy<{ actions::STATS_GET }>, Data<IndexScheduler>>,
     auth_controller: GuardedData<ActionPolicy<{ actions::STATS_GET }>, Data<AuthController>>,
+    params: AwebQueryParameter<GetIndexStatsParams, DeserrQueryParamError>,
 ) -> Result<HttpResponse, ResponseError> {
     let filters = index_scheduler.filters();
+    let params = params.into_inner();
 
-    let stats = create_all_stats((*index_scheduler).clone(), (*auth_controller).clone(), filters)?;
+    let stats =
+        create_all_stats((*index_scheduler).clone(), (*auth_controller).clone(), filters, params)?;
 
     debug!(returns = ?stats, "Get stats");
     Ok(HttpResponse::Ok().json(stats))
@@ -485,17 +464,21 @@ pub fn create_all_stats(
     index_scheduler: Data<IndexScheduler>,
     auth_controller: Data<AuthController>,
     filters: &meilisearch_auth::AuthFilter,
+    params: GetIndexStatsParams,
 ) -> Result<Stats, ResponseError> {
     let mut last_task: Option<OffsetDateTime> = None;
     let mut indexes = BTreeMap::new();
     let mut database_size = 0;
     let mut used_database_size = 0;
 
-    for index_uid in index_scheduler.index_names()? {
+    let size_format = params.size_format.unwrap_or(SizeFormat::Raw); // default to `raw` for backcompat.
+    let Param(show_internal_database_sizes) = params.show_internal_database_sizes;
+
+    for index_uid in index_scheduler.user_index_names()? {
         // Accumulate the size of all indexes, even unauthorized ones, so
         // as to return a database_size representative of the correct database size on disk.
         // See <https://github.com/meilisearch/meilisearch/pull/3541#discussion_r1126747643> for context.
-        let stats = index_scheduler.index_stats(&index_uid)?;
+        let stats = index_scheduler.user_index_stats(&index_uid)?;
         database_size += stats.inner_stats.database_size;
         used_database_size += stats.inner_stats.used_database_size;
 
@@ -506,13 +489,19 @@ pub fn create_all_stats(
         last_task = last_task.map_or(Some(stats.inner_stats.updated_at), |last| {
             Some(last.max(stats.inner_stats.updated_at))
         });
-        indexes.insert(index_uid.to_string(), stats.into());
+        indexes.insert(
+            index_uid.to_string(),
+            IndexStats::from_db_index_stats(stats, size_format, show_internal_database_sizes),
+        );
     }
 
     database_size += index_scheduler.size()?;
     used_database_size += index_scheduler.used_size()?;
     database_size += auth_controller.size()?;
     used_database_size += auth_controller.used_size()?;
+
+    let database_size = Size::new(database_size, size_format);
+    let used_database_size = Size::new(used_database_size, size_format);
 
     let stats = Stats { database_size, used_database_size, last_update: last_task, indexes };
     Ok(stats)
@@ -531,21 +520,19 @@ struct VersionResponse {
 
 /// Get version
 ///
-/// Current version of Meilisearch.
-#[utoipa::path(
-    get,
-    path = "/version",
-    tag = "Version",
+/// Return the current Meilisearch version, including the commit SHA and build date.
+#[routes::path(
+    override_tag = "Version",
     security(("Bearer" = ["version", "*"])),
     responses(
-        (status = 200, description = "Instance is healthy", body = VersionResponse, content_type = "application/json", example = json!(
+        (status = 200, description = "Instance is healthy.", body = VersionResponse, content_type = "application/json", example = json!(
             {
                 "commitSha": "b46889b5f0f2f8b91438a08a358ba8f05fc09fc1",
                 "commitDate": "2021-07-08",
                 "pkgVersion": "0.23.0"
             }
         )),
-        (status = 401, description = "The authorization header is missing", body = ResponseError, content_type = "application/json", example = json!(
+        (status = 401, description = "The authorization header is missing.", body = ResponseError, content_type = "application/json", example = json!(
             {
                 "message": "The Authorization header is missing. It must use the bearer authorization method.",
                 "code": "missing_authorization_header",
@@ -586,29 +573,37 @@ struct HealthResponse {
 enum HealthStatus {
     #[default]
     Available,
+    MustRestart,
 }
 
-/// Get Health
+/// Get health
 ///
-/// The health check endpoint enables you to periodically test the health of
-/// your Meilisearch instance.
-#[utoipa::path(
-    get,
-    path = "/health",
-    tag = "Health",
+/// The health check endpoint enables you to periodically test the health of your Meilisearch instance. Returns a simple status indicating that the server is available.
+///
+/// The engine will return `available` status with a `200` status code when the instance is healthy.
+/// It will return `mustRestart` status with a `500` status code if the instance requires a restart.
+/// This restart is required after a compaction of the task queue for example.
+#[routes::path(
     responses(
-        (status = 200, description = "Instance is healthy", body = HealthResponse, content_type = "application/json", example = json!(
+        (status = 200, description = "Instance is healthy.", body = HealthResponse, content_type = "application/json", example = json!(
             {
                 "status": "available"
             }
         )),
-    )
+    ),
+    override_tag = "Health",
+    security()
 )]
 pub async fn get_health(
     index_scheduler: Data<IndexScheduler>,
     auth_controller: Data<AuthController>,
     search_queue: Data<SearchQueue>,
 ) -> Result<HttpResponse, ResponseError> {
+    if tasks::compact::COMPACTION_SUCCESSFUL.load(Ordering::Relaxed) {
+        return Ok(HttpResponse::InternalServerError()
+            .json(HealthResponse { status: HealthStatus::MustRestart }));
+    }
+
     search_queue.health().unwrap();
     index_scheduler.health().unwrap();
     auth_controller.health().unwrap();

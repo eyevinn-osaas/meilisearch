@@ -4,6 +4,7 @@ use std::ops::Deref;
 use big_s::S;
 use bumpalo::Bump;
 use heed::{EnvOpenOptions, RwTxn};
+use http_client::policy::IpPolicy;
 use maplit::btreemap;
 use memmap2::Mmap;
 use tempfile::TempDir;
@@ -12,6 +13,7 @@ use crate::constants::RESERVED_GEO_FIELD_NAME;
 use crate::error::{Error, InternalError};
 use crate::index::{DEFAULT_MIN_WORD_LEN_ONE_TYPO, DEFAULT_MIN_WORD_LEN_TWO_TYPOS};
 use crate::progress::Progress;
+use crate::search::facet::IndexFilter;
 use crate::update::new::indexer;
 use crate::update::settings::InnerIndexSettings;
 use crate::update::{
@@ -20,7 +22,10 @@ use crate::update::{
 };
 use crate::vector::settings::{EmbedderSource, EmbeddingSettings};
 use crate::vector::RuntimeEmbedders;
-use crate::{db_snap, obkv_to_json, Filter, FilterableAttributesRule, Index, Search, SearchResult};
+use crate::{
+    db_snap, obkv_to_json, CreateOrOpen, FieldsIdsMap, Filter, FilterableAttributesRule, Index,
+    MustStopProcessing, Search, SearchResult,
+};
 
 pub(crate) struct TempIndex {
     pub inner: Index,
@@ -45,10 +50,11 @@ impl TempIndex {
         let mut options = options.read_txn_without_tls();
         options.map_size(size);
         let _tempdir = TempDir::new_in(".").unwrap();
-        let inner = Index::new(options, _tempdir.path(), true).unwrap();
+        let inner =
+            Index::new(options, _tempdir.path(), CreateOrOpen::create_without_shards()).unwrap();
         let indexer_config = IndexerConfig::default();
         let index_documents_config = IndexDocumentsConfig::default();
-        let progress = Progress::default();
+        let progress = Progress::quiet();
 
         Self { inner, indexer_config, index_documents_config, progress, _tempdir }
     }
@@ -70,7 +76,14 @@ impl TempIndex {
         let db_fields_ids_map = self.inner.fields_ids_map(&rtxn)?;
         let mut new_fields_ids_map = db_fields_ids_map.clone();
 
-        let embedders = InnerIndexSettings::from_index(&self.inner, &rtxn, None)?.runtime_embedders;
+        let embedders = InnerIndexSettings::from_index(
+            &self.inner,
+            &rtxn,
+            // NO DANGER: test code
+            &IpPolicy::danger_always_allow(),
+            None,
+        )?
+        .runtime_embedders;
         let mut indexer = indexer::IndexOperations::new();
         match self.index_documents_config.update_method {
             IndexDocumentsMethod::ReplaceDocuments => {
@@ -88,8 +101,8 @@ impl TempIndex {
             &rtxn,
             None,
             &mut new_fields_ids_map,
-            &|| false,
-            Progress::default(),
+            &MustStopProcessing::default(),
+            Progress::quiet(),
             None,
         )?;
 
@@ -108,8 +121,10 @@ impl TempIndex {
                 primary_key,
                 &document_changes,
                 embedders,
-                &|| false,
-                &Progress::default(),
+                &MustStopProcessing::default(),
+                &Progress::quiet(),
+                // NO DANGER: test
+                &IpPolicy::danger_always_allow(),
                 &Default::default(),
             )
         })
@@ -142,7 +157,13 @@ impl TempIndex {
     ) -> Result<(), crate::error::Error> {
         let mut builder = update::Settings::new(wtxn, &self.inner, &self.indexer_config);
         update(&mut builder);
-        builder.execute(&|| false, &Progress::default(), Default::default())?;
+        builder.execute(
+            &MustStopProcessing::default(),
+            &Progress::quiet(),
+            // NO DANGER: test
+            &IpPolicy::danger_always_allow(),
+            Default::default(),
+        )?;
         Ok(())
     }
 
@@ -158,12 +179,19 @@ impl TempIndex {
         let db_fields_ids_map = self.inner.fields_ids_map(&rtxn)?;
         let mut new_fields_ids_map = db_fields_ids_map.clone();
 
-        let embedders = InnerIndexSettings::from_index(&self.inner, &rtxn, None)?.runtime_embedders;
+        let embedders = InnerIndexSettings::from_index(
+            &self.inner,
+            &rtxn,
+            // NO DANGER: test
+            &IpPolicy::danger_always_allow(),
+            None,
+        )?
+        .runtime_embedders;
 
         let mut indexer = indexer::IndexOperations::new();
         let external_document_ids: Vec<_> =
             external_document_ids.iter().map(AsRef::as_ref).collect();
-        indexer.delete_documents(external_document_ids.as_slice());
+        indexer.delete_documents_by_external_ids(external_document_ids.as_slice());
 
         let indexer_alloc = Bump::new();
         let (document_changes, operation_stats, primary_key) = indexer.into_changes(
@@ -172,8 +200,8 @@ impl TempIndex {
             &rtxn,
             None,
             &mut new_fields_ids_map,
-            &|| false,
-            Progress::default(),
+            &MustStopProcessing::default(),
+            Progress::quiet(),
             None,
         )?;
 
@@ -192,8 +220,10 @@ impl TempIndex {
                 primary_key,
                 &document_changes,
                 embedders,
-                &|| false,
-                &Progress::default(),
+                &MustStopProcessing::default(),
+                &Progress::quiet(),
+                // NO DANGER: test
+                &IpPolicy::danger_always_allow(),
                 &Default::default(),
             )
         })
@@ -214,19 +244,26 @@ impl TempIndex {
         self.delete_documents(vec![external_document_id.to_string()])
     }
 
-    pub fn search<'a>(&'a self, rtxn: &'a heed::RoTxn<'a>) -> Search<'a> {
-        self.inner.search(rtxn, &self.progress)
+    pub fn search<'a>(
+        &'a self,
+        rtxn: &'a heed::RoTxn<'a>,
+        fields_ids_map: &'a FieldsIdsMap,
+    ) -> Search<'a> {
+        self.inner.search(
+            rtxn,
+            "test",
+            fields_ids_map,
+            time::OffsetDateTime::now_utc(),
+            &self.progress,
+        )
     }
 }
 
 #[test]
 fn aborting_indexation() {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::Ordering::Relaxed;
-
     let index = TempIndex::new();
     let mut wtxn = index.inner.write_txn().unwrap();
-    let should_abort = AtomicBool::new(false);
+    let should_abort = MustStopProcessing::default();
 
     let indexer_config = &index.indexer_config;
     let pool = &indexer_config.thread_pool;
@@ -252,13 +289,13 @@ fn aborting_indexation() {
             &rtxn,
             None,
             &mut new_fields_ids_map,
-            &|| false,
-            Progress::default(),
+            &MustStopProcessing::default(),
+            Progress::quiet(),
             None,
         )
         .unwrap();
 
-    should_abort.store(true, Relaxed);
+    should_abort.must_stop();
 
     let err = pool
         .install(|| {
@@ -272,8 +309,10 @@ fn aborting_indexation() {
                 primary_key,
                 &document_changes,
                 embedders,
-                &|| should_abort.load(Relaxed),
-                &Progress::default(),
+                &should_abort,
+                &Progress::quiet(),
+                // NO DANGER: test
+                &IpPolicy::danger_always_allow(),
                 &Default::default(),
             )
         })
@@ -395,8 +434,9 @@ fn add_documents_and_set_searchable_fields() {
 
     // ensure we get the right real searchable fields + user defined searchable fields
     let rtxn = index.read_txn().unwrap();
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
 
-    let real = index.searchable_fields(&rtxn).unwrap();
+    let real = index.searchable_fields(&rtxn, &fields_ids_map).unwrap();
     assert_eq!(real, &["doggo", "name", "doggo.name", "doggo.age"]);
 
     let user_defined = index.user_defined_searchable_fields(&rtxn).unwrap().unwrap();
@@ -415,8 +455,9 @@ fn set_searchable_fields_and_add_documents() {
 
     // ensure we get the right real searchable fields + user defined searchable fields
     let rtxn = index.read_txn().unwrap();
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
 
-    let real = index.searchable_fields(&rtxn).unwrap();
+    let real = index.searchable_fields(&rtxn, &fields_ids_map).unwrap();
     assert!(real.is_empty());
     let user_defined = index.user_defined_searchable_fields(&rtxn).unwrap().unwrap();
     assert_eq!(user_defined, &["doggo", "name"]);
@@ -431,8 +472,9 @@ fn set_searchable_fields_and_add_documents() {
 
     // ensure we get the right real searchable fields + user defined searchable fields
     let rtxn = index.read_txn().unwrap();
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
 
-    let real = index.searchable_fields(&rtxn).unwrap();
+    let real = index.searchable_fields(&rtxn, &fields_ids_map).unwrap();
     assert_eq!(real, &["doggo", "name", "doggo.name", "doggo.age"]);
 
     let user_defined = index.user_defined_searchable_fields(&rtxn).unwrap().unwrap();
@@ -462,60 +504,77 @@ fn test_basic_geo_bounding_box() {
 
     // ensure we get the right real searchable fields + user defined searchable fields
     let rtxn = index.read_txn().unwrap();
-    let mut search = index.search(&rtxn);
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
+    let mut search = index.search(&rtxn, &fields_ids_map);
 
     // exact match a document
     let search_result = search
-        .filter(Filter::from_str("_geoBoundingBox([0, 0], [0, 0])").unwrap().unwrap())
+        .filter(Some(IndexFilter::from(
+            Filter::from_str("_geoBoundingBox([0, 0], [0, 0])").unwrap().unwrap(),
+        )))
         .execute()
         .unwrap();
     insta::assert_debug_snapshot!(search_result.candidates, @"RoaringBitmap<[0]>");
 
     // match a document in the middle of the rectangle
     let search_result = search
-        .filter(Filter::from_str("_geoBoundingBox([10, 10], [-10, -10])").unwrap().unwrap())
+        .filter(Some(IndexFilter::from(
+            Filter::from_str("_geoBoundingBox([10, 10], [-10, -10])").unwrap().unwrap(),
+        )))
         .execute()
         .unwrap();
     insta::assert_debug_snapshot!(search_result.candidates, @"RoaringBitmap<[0]>");
 
     // select everything
     let search_result = search
-        .filter(Filter::from_str("_geoBoundingBox([90, 180], [-90, -180])").unwrap().unwrap())
+        .filter(Some(IndexFilter::from(
+            Filter::from_str("_geoBoundingBox([90, 180], [-90, -180])").unwrap().unwrap(),
+        )))
         .execute()
         .unwrap();
     insta::assert_debug_snapshot!(search_result.candidates, @"RoaringBitmap<[0, 1, 2, 3, 4]>");
 
     // go on the edge of the longitude
     let search_result = search
-        .filter(Filter::from_str("_geoBoundingBox([0, -170], [0, 180])").unwrap().unwrap())
+        .filter(Some(IndexFilter::from(
+            Filter::from_str("_geoBoundingBox([0, -170], [0, 180])").unwrap().unwrap(),
+        )))
         .execute()
         .unwrap();
     insta::assert_debug_snapshot!(search_result.candidates, @"RoaringBitmap<[1]>");
 
     // go on the other edge of the longitude
     let search_result = search
-        .filter(Filter::from_str("_geoBoundingBox([0, -180], [0, 170])").unwrap().unwrap())
+        .filter(Some(IndexFilter::from(
+            Filter::from_str("_geoBoundingBox([0, -180], [0, 170])").unwrap().unwrap(),
+        )))
         .execute()
         .unwrap();
     insta::assert_debug_snapshot!(search_result.candidates, @"RoaringBitmap<[2]>");
 
     // wrap around the longitude
     let search_result = search
-        .filter(Filter::from_str("_geoBoundingBox([0, -170], [0, 170])").unwrap().unwrap())
+        .filter(Some(IndexFilter::from(
+            Filter::from_str("_geoBoundingBox([0, -170], [0, 170])").unwrap().unwrap(),
+        )))
         .execute()
         .unwrap();
     insta::assert_debug_snapshot!(search_result.candidates, @"RoaringBitmap<[1, 2]>");
 
     // go on the edge of the latitude
     let search_result = search
-        .filter(Filter::from_str("_geoBoundingBox([90, 0], [80, 0])").unwrap().unwrap())
+        .filter(Some(IndexFilter::from(
+            Filter::from_str("_geoBoundingBox([90, 0], [80, 0])").unwrap().unwrap(),
+        )))
         .execute()
         .unwrap();
     insta::assert_debug_snapshot!(search_result.candidates, @"RoaringBitmap<[3]>");
 
     // go on the edge of the latitude
     let search_result = search
-        .filter(Filter::from_str("_geoBoundingBox([-80, 0], [-90, 0])").unwrap().unwrap())
+        .filter(Some(IndexFilter::from(
+            Filter::from_str("_geoBoundingBox([-80, 0], [-90, 0])").unwrap().unwrap(),
+        )))
         .execute()
         .unwrap();
     insta::assert_debug_snapshot!(search_result.candidates, @"RoaringBitmap<[4]>");
@@ -524,28 +583,32 @@ fn test_basic_geo_bounding_box() {
 
     // try to wrap around the latitude
     let error = search
-        .filter(Filter::from_str("_geoBoundingBox([-80, 0], [80, 0])").unwrap().unwrap())
+        .filter(Some(IndexFilter::from(
+            Filter::from_str("_geoBoundingBox([-80, 0], [80, 0])").unwrap().unwrap(),
+        )))
         .execute()
         .unwrap_err();
     insta::assert_snapshot!(
         error,
         @r###"
-        The top latitude `-80` is below the bottom latitude `80`.
-        32:33 _geoBoundingBox([-80, 0], [80, 0])
-        "###
+    The top latitude `-80` is below the bottom latitude `80`.
+    32 `_geoBoundingBox([-80, 0], [80, 0])`
+    "###
     );
 
     // send a top latitude lower than the bottow latitude
     let error = search
-        .filter(Filter::from_str("_geoBoundingBox([-10, 0], [10, 0])").unwrap().unwrap())
+        .filter(Some(IndexFilter::from(
+            Filter::from_str("_geoBoundingBox([-10, 0], [10, 0])").unwrap().unwrap(),
+        )))
         .execute()
         .unwrap_err();
     insta::assert_snapshot!(
         error,
         @r###"
-        The top latitude `-10` is below the bottom latitude `10`.
-        32:33 _geoBoundingBox([-10, 0], [10, 0])
-        "###
+    The top latitude `-10` is below the bottom latitude `10`.
+    32 `_geoBoundingBox([-10, 0], [10, 0])`
+    "###
     );
 }
 
@@ -571,19 +634,24 @@ fn test_contains() {
         .unwrap();
 
     let rtxn = index.read_txn().unwrap();
-    let mut search = index.search(&rtxn);
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
+    let mut search = index.search(&rtxn, &fields_ids_map);
     let search_result = search
-        .filter(Filter::from_str("doggo CONTAINS kefir").unwrap().unwrap())
+        .filter(Some(IndexFilter::from(Filter::from_str("doggo CONTAINS kefir").unwrap().unwrap())))
         .execute()
         .unwrap();
     insta::assert_debug_snapshot!(search_result.candidates, @"RoaringBitmap<[0, 1]>");
-    let mut search = index.search(&rtxn);
-    let search_result =
-        search.filter(Filter::from_str("doggo CONTAINS KEF").unwrap().unwrap()).execute().unwrap();
-    insta::assert_debug_snapshot!(search_result.candidates, @"RoaringBitmap<[0, 1, 2]>");
-    let mut search = index.search(&rtxn);
+    let mut search = index.search(&rtxn, &fields_ids_map);
     let search_result = search
-        .filter(Filter::from_str("doggo NOT CONTAINS fir").unwrap().unwrap())
+        .filter(Some(IndexFilter::from(Filter::from_str("doggo CONTAINS KEF").unwrap().unwrap())))
+        .execute()
+        .unwrap();
+    insta::assert_debug_snapshot!(search_result.candidates, @"RoaringBitmap<[0, 1, 2]>");
+    let mut search = index.search(&rtxn, &fields_ids_map);
+    let search_result = search
+        .filter(Some(IndexFilter::from(
+            Filter::from_str("doggo NOT CONTAINS fir").unwrap().unwrap(),
+        )))
         .execute()
         .unwrap();
     insta::assert_debug_snapshot!(search_result.candidates, @"RoaringBitmap<[2, 4, 5]>");
@@ -1102,7 +1170,8 @@ fn bug_3021_fourth() {
         "###);
 
     let rtxn = index.read_txn().unwrap();
-    let search = index.search(&rtxn);
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
+    let search = index.search(&rtxn, &fields_ids_map);
     let SearchResult {
         matching_words: _,
         candidates: _,
@@ -1111,6 +1180,7 @@ fn bug_3021_fourth() {
         degraded: _,
         used_negative_operator: _,
         query_vector: _,
+        inline_rule_condition_outcomes: _,
     } = search.execute().unwrap();
     let primary_key_id = index.fields_ids_map(&rtxn).unwrap().id("primary_key").unwrap();
     documents_ids.sort_unstable();
@@ -1270,7 +1340,8 @@ fn attribute_weights_after_swapping_searchable_attributes() {
         .unwrap();
 
     let rtxn = index.read_txn().unwrap();
-    let mut search = index.search(&rtxn);
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
+    let mut search = index.search(&rtxn, &fields_ids_map);
     let results = search.query("kefir").execute().unwrap();
 
     // We should find kefir the dog first
@@ -1288,7 +1359,8 @@ fn attribute_weights_after_swapping_searchable_attributes() {
         .unwrap();
 
     let rtxn = index.read_txn().unwrap();
-    let mut search = index.search(&rtxn);
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
+    let mut search = index.search(&rtxn, &fields_ids_map);
     let results = search.query("kefir").execute().unwrap();
 
     // We should find tamo first
@@ -1322,7 +1394,8 @@ fn vectors_are_never_indexed_as_searchable_or_filterable() {
         "###);
 
     let rtxn = index.read_txn().unwrap();
-    let mut search = index.search(&rtxn);
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
+    let mut search = index.search(&rtxn, &fields_ids_map);
     let results = search.query("2345").execute().unwrap();
     assert!(results.candidates.is_empty());
     drop(rtxn);
@@ -1347,14 +1420,18 @@ fn vectors_are_never_indexed_as_searchable_or_filterable() {
         "###);
 
     let rtxn = index.read_txn().unwrap();
-    let mut search = index.search(&rtxn);
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
+    let mut search = index.search(&rtxn, &fields_ids_map);
     let results = search.query("2345").execute().unwrap();
     assert!(results.candidates.is_empty());
 
-    let mut search = index.search(&rtxn);
-    let results =
-        dbg!(search.filter(Filter::from_str("_vectors.doggo = 6789").unwrap().unwrap()).execute())
-            .unwrap();
+    let mut search = index.search(&rtxn, &fields_ids_map);
+    let results = dbg!(search
+        .filter(Some(IndexFilter::from(
+            Filter::from_str("_vectors.doggo = 6789").unwrap().unwrap()
+        )))
+        .execute())
+    .unwrap();
     assert!(results.candidates.is_empty());
 
     index
@@ -1378,13 +1455,16 @@ fn vectors_are_never_indexed_as_searchable_or_filterable() {
         "###);
 
     let rtxn = index.read_txn().unwrap();
-    let mut search = index.search(&rtxn);
+    let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
+    let mut search = index.search(&rtxn, &fields_ids_map);
     let results = search.query("2345").execute().unwrap();
     assert!(results.candidates.is_empty());
 
-    let mut search = index.search(&rtxn);
+    let mut search = index.search(&rtxn, &fields_ids_map);
     let results = search
-        .filter(Filter::from_str("_vectors.doggo = 6789").unwrap().unwrap())
+        .filter(Some(IndexFilter::from(
+            Filter::from_str("_vectors.doggo = 6789").unwrap().unwrap(),
+        )))
         .execute()
         .unwrap();
     assert!(results.candidates.is_empty());

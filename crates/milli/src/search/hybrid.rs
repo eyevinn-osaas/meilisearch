@@ -4,12 +4,16 @@ use heed::RoTxn;
 use itertools::Itertools;
 use roaring::RoaringBitmap;
 
+use crate::dynamic_search_rules::ConditionOutcomes;
 use crate::score_details::{ScoreDetails, ScoreValue, ScoringStrategy};
 use crate::search::new::{distinct_fid, distinct_single_docid};
-use crate::search::steps::SearchStep;
+use crate::search::steps::RetrieveIndexDataStep;
 use crate::search::SemanticSearch;
 use crate::vector::{Embedding, SearchQuery};
-use crate::{Index, MatchingWords, Result, Search, SearchResult};
+use crate::{
+    merge_positioned_hits_into_page, FieldsIdsMap, Index, MatchingWords, PinDoc, Precedence,
+    Result, Search, SearchResult,
+};
 
 struct ScoreWithRatioResult {
     matching_words: MatchingWords,
@@ -18,10 +22,14 @@ struct ScoreWithRatioResult {
     degraded: bool,
     used_negative_operator: bool,
     query_vector: Option<Embedding>,
+    inline_rule_condition_outcomes: Option<ConditionOutcomes>,
 }
 
 type ScoreWithRatio = (Vec<ScoreDetails>, f32);
 
+// NOTE: Pinned documents (ScoreDetails::Pin) are extracted before the score-based merge so they
+// never reach this comparator. The merge-level extraction ensures pins are re-injected at their
+// target positions after the organic merge completes.
 #[tracing::instrument(level = "trace", skip_all, target = "search::hybrid")]
 fn compare_scores(
     &(ref left_scores, left_ratio): &ScoreWithRatio,
@@ -88,19 +96,53 @@ impl ScoreWithRatioResult {
             degraded: results.degraded,
             used_negative_operator: results.used_negative_operator,
             query_vector: results.query_vector,
+            inline_rule_condition_outcomes: results.inline_rule_condition_outcomes,
         }
     }
 
     #[tracing::instrument(level = "trace", skip_all, target = "search::hybrid")]
+    #[allow(clippy::too_many_arguments)]
     fn merge(
-        vector_results: Self,
-        keyword_results: Self,
+        mut vector_results: Self,
+        mut keyword_results: Self,
         from: usize,
         length: usize,
         distinct: Option<&str>,
         index: &Index,
         rtxn: &RoTxn<'_>,
+        fields_ids_map: &FieldsIdsMap,
     ) -> Result<(SearchResult, u32)> {
+        // Pinned documents carry ScoreDetails::Pin, which is a placement directive, not a score.
+        // We extract them before the score-based merge, merge organic results normally, then
+        // merge the pins into the requested page in linear time.
+        let mut pins: Vec<PinDoc> = Vec::new();
+        let mut pinned_doc_ids = RoaringBitmap::new();
+
+        for results in [&mut keyword_results.document_scores, &mut vector_results.document_scores] {
+            results.retain(|(doc_id, (scores, _))| {
+                if let Some(ScoreDetails::Pin { position, precedence, rule_uid }) = scores.first() {
+                    if pinned_doc_ids.insert(*doc_id) {
+                        pins.push(PinDoc {
+                            position: *position,
+                            precedence: Precedence(*precedence),
+                            id: *doc_id,
+                            rule_uid: rule_uid.clone(),
+                        });
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        pins.sort_by_key(|pin| pin.position);
+
+        // When pins are present we need the organic prefix up to the end of the
+        // requested page, then we merge pins into that prefix before slicing the
+        // page. This naturally pumps late pins forward when organic results run out.
+        let (ranked_from, ranked_length) =
+            if pins.is_empty() { (from, length) } else { (0, from.saturating_add(length)) };
+
         #[derive(Clone, Copy)]
         enum ResultSource {
             Semantic,
@@ -115,8 +157,10 @@ impl ScoreWithRatioResult {
             vector_results.document_scores.len() + keyword_results.document_scores.len(),
         );
 
-        let distinct_fid = distinct_fid(distinct, index, rtxn)?;
-        let mut excluded_documents = RoaringBitmap::new();
+        let distinct_fid = distinct_fid(distinct, index, rtxn, fields_ids_map)?;
+        // Seed excluded_documents with pinned docids so they don't appear as organic results
+        // (they'll be re-injected at their target positions after the merge).
+        let mut excluded_documents = pinned_doc_ids.clone();
         for res in vector_results
             .document_scores
             .into_iter()
@@ -152,10 +196,10 @@ impl ScoreWithRatioResult {
 
                 Some(Ok(item))
             })
-            // start skipping **after** the filter
-            .skip(from)
-            // take **after** skipping
-            .take(length)
+            // start skipping after the filter, adjusted for pin slots
+            .skip(ranked_from)
+            // take after skipping, adjusted for pin slots
+            .take(ranked_length)
         {
             let ((docid, (main_score, _sub_score)), source) = res?;
             if let ResultSource::Semantic = source {
@@ -165,6 +209,9 @@ impl ScoreWithRatioResult {
             // TODO: pass both scores to documents_score in some way?
             document_scores.push(main_score);
         }
+
+        (documents_ids, document_scores) =
+            merge_pins_into_page(&pins, from, length, documents_ids, document_scores);
 
         // compute the set of candidates from both sets
         let candidates = vector_results.candidates | keyword_results.candidates;
@@ -190,10 +237,45 @@ impl ScoreWithRatioResult {
                 used_negative_operator: vector_results.used_negative_operator
                     | keyword_results.used_negative_operator,
                 query_vector: vector_results.query_vector,
+                inline_rule_condition_outcomes: keyword_results.inline_rule_condition_outcomes,
             },
             semantic_hit_count,
         ))
     }
+}
+
+fn merge_pins_into_page(
+    pins: &[PinDoc],
+    from: usize,
+    length: usize,
+    documents_ids: Vec<u32>,
+    document_scores: Vec<Vec<ScoreDetails>>,
+) -> (Vec<u32>, Vec<Vec<ScoreDetails>>) {
+    if pins.is_empty() {
+        return (documents_ids, document_scores);
+    }
+
+    let organic_hits = documents_ids.into_iter().zip(document_scores).collect();
+    let merged_hits = merge_positioned_hits_into_page(
+        pins.len(),
+        pins,
+        from,
+        length,
+        organic_hits,
+        |pin| pin.position,
+        |pin| {
+            (
+                pin.id,
+                vec![ScoreDetails::Pin {
+                    position: pin.position,
+                    precedence: pin.precedence.0,
+                    rule_uid: pin.rule_uid.clone(),
+                }],
+            )
+        },
+    );
+
+    merged_hits.into_iter().unzip()
 }
 
 impl Search<'_> {
@@ -218,11 +300,16 @@ impl Search<'_> {
             max_total_hits: self.max_total_hits,
             rtxn: self.rtxn,
             index: self.index,
+            fields_ids_map: self.fields_ids_map,
+            index_uid: self.index_uid,
+            before_search: self.before_search,
             semantic: self.semantic.clone(),
             deadline: self.deadline.clone(),
             ranking_score_threshold: self.ranking_score_threshold,
             locales: self.locales.clone(),
             progress: self.progress,
+            dynamic_search_rules: self.dynamic_search_rules,
+            candidates: self.candidates,
         };
 
         let semantic = search.semantic.take();
@@ -243,7 +330,7 @@ impl Search<'_> {
             Some(vector_query) => vector_query,
             None => {
                 // attempt to embed the vector
-                self.progress.update_progress(SearchStep::Embed);
+                self.progress.update_progress(RetrieveIndexDataStep::EmbedQuery);
                 let span = tracing::trace_span!(target: "search::hybrid", "embed_one");
                 let _entered = span.enter();
 
@@ -255,9 +342,7 @@ impl Search<'_> {
                     (q, media) => SearchQuery::Media { q, media },
                 };
 
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-
-                match embedder.embed_search(query, Some(deadline)) {
+                match embedder.embed_search(query, self.deadline.to_instant()) {
                     Ok(embedding) => embedding,
                     Err(error) => {
                         tracing::error!(error=%error, "Embedding failed");
@@ -293,6 +378,7 @@ impl Search<'_> {
             search.distinct.as_deref(),
             search.index,
             search.rtxn,
+            search.fields_ids_map,
         )?;
         assert!(merge_results.documents_ids.len() <= self.limit);
         Ok((merge_results, Some(semantic_hit_count)))
@@ -330,10 +416,11 @@ fn return_keyword_results(
         degraded,
         used_negative_operator,
         query_vector,
+        inline_rule_condition_outcomes,
     }: SearchResult,
 ) -> (SearchResult, Option<u32>) {
     let (documents_ids, document_scores) = if offset >= documents_ids.len() ||
-    // technically redudant because documents_ids.len() == document_scores.len(),
+    // technically redundant because documents_ids.len() == document_scores.len(),
     // defensive programming
     offset >= document_scores.len()
     {
@@ -357,6 +444,7 @@ fn return_keyword_results(
             degraded,
             used_negative_operator,
             query_vector,
+            inline_rule_condition_outcomes,
         },
         Some(0),
     )

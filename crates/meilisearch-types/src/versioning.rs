@@ -34,6 +34,7 @@ pub fn get_version(db_path: &Path) -> Result<(u32, u32, u32), VersionFileError> 
     let version_path = db_path.join(VERSION_FILE_NAME);
 
     match fs::read_to_string(version_path) {
+        Ok(version) if version.trim().is_empty() => Err(VersionFileError::MissingVersionFile),
         Ok(version) => parse_version(&version),
         Err(error) => match error.kind() {
             ErrorKind::NotFound => Err(VersionFileError::MissingVersionFile),
@@ -80,17 +81,62 @@ pub enum VersionFileError {
     MalformedVersionFile { context: String },
     #[error(
         "Your database version ({major}.{minor}.{patch}) is incompatible with your current engine version ({}).\n\
-        To migrate data between Meilisearch versions, please follow our guide on https://www.meilisearch.com/docs/learn/update_and_migration/updating.",
+        To migrate data between Meilisearch versions, please follow our guide on https://www.meilisearch.com/docs/learn/update_and_migration/updating.\n\
+        Alternatively, you can set the `--upgrade-db` flag (or the `MEILI_UPGRADE_DB` environment variable) to upgrade the database on startup.",
         env!("CARGO_PKG_VERSION").to_string()
     )]
     VersionMismatch { major: u32, minor: u32, patch: u32 },
     #[error("Database version {major}.{minor}.{patch} is higher than the Meilisearch version {VERSION_MAJOR}.{VERSION_MINOR}.{VERSION_PATCH}. Downgrade is not supported")]
     DowngradeNotSupported { major: u32, minor: u32, patch: u32 },
-    #[error("Database version {major}.{minor}.{patch} is too old for the experimental dumpless upgrade feature. Please generate a dump using the v{major}.{minor}.{patch} and import it in the v{VERSION_MAJOR}.{VERSION_MINOR}.{VERSION_PATCH}")]
+    #[error("Database version {major}.{minor}.{patch} is too old to be upgraded via `--upgrade-db`. Please generate a dump using the v{major}.{minor}.{patch} and import it in the v{VERSION_MAJOR}.{VERSION_MINOR}.{VERSION_PATCH}")]
     TooOldForAutomaticUpgrade { major: u32, minor: u32, patch: u32 },
     #[error("Error while modifying the database: {0}")]
     ErrorWhileModifyingTheDatabase(#[from] heed::Error),
 
     #[error(transparent)]
     AnyhowError(#[from] anyhow::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn missing_version_file() {
+        let dir = tempdir().unwrap();
+        let err = get_version(dir.path()).unwrap_err();
+        assert!(matches!(err, VersionFileError::MissingVersionFile));
+    }
+
+    #[test]
+    fn empty_version_file_treated_as_missing() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(VERSION_FILE_NAME), "").unwrap();
+        let err = get_version(dir.path()).unwrap_err();
+        assert!(matches!(err, VersionFileError::MissingVersionFile));
+    }
+
+    #[test]
+    fn whitespace_only_version_file_treated_as_missing() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(VERSION_FILE_NAME), "  \n\t  ").unwrap();
+        let err = get_version(dir.path()).unwrap_err();
+        assert!(matches!(err, VersionFileError::MissingVersionFile));
+    }
+
+    #[test]
+    fn valid_version_file() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(VERSION_FILE_NAME), "1.12.0").unwrap();
+        assert_eq!(get_version(dir.path()).unwrap(), (1, 12, 0));
+    }
+
+    #[test]
+    fn malformed_version_file() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(VERSION_FILE_NAME), "not-a-version").unwrap();
+        let err = get_version(dir.path()).unwrap_err();
+        assert!(matches!(err, VersionFileError::MalformedVersionFile { .. }));
+    }
 }

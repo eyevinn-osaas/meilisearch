@@ -3,7 +3,7 @@
 Currently this repository hosts two kinds of benchmarks:
 
 1. The older "milli benchmarks", that use [criterion](https://github.com/bheisler/criterion.rs) and live in the "benchmarks" directory.
-2. The newer "bench" that are workload-based and so split between the [`workloads`](./workloads/) directory and the [`xtask::bench`](./xtask/src/bench/) module.
+2. The newer "bench" that are workload-based and so split between the [`workloads`](./workloads/) directory and the [`xtask::bench`](./crates/xtask/src/bench/) module.
 
 This document describes the newer "bench" benchmarks. For more details on the "milli benchmarks", see [benchmarks/README.md](./benchmarks/README.md).
 
@@ -141,8 +141,8 @@ They are JSON files with the following structure (comments are not actually supp
   "assets": {
     // name of the asset.
     // Must be unique at the workload level.
-    // For better results, the same asset (same sha256) should have the same name accross workloads.
-    // Having multiple assets with the same name and distinct hashes is supported accross workloads,
+    // For better results, the same asset (same sha256) should have the same name across workloads.
+    // Having multiple assets with the same name and distinct hashes is supported across workloads,
     // but will lead to superfluous downloads.
     //
     // Assets are stored in the `bench/assets/` directory by default.

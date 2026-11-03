@@ -8,13 +8,14 @@ use bumpalo::Bump;
 use clap::Parser;
 use either::Either;
 use fuzzers::Operation;
+use http_client::policy::IpPolicy;
 use milli::documents::mmap_from_objects;
 use milli::heed::EnvOpenOptions;
 use milli::progress::Progress;
 use milli::update::new::indexer;
 use milli::update::{IndexerConfig, MissingDocumentPolicy};
 use milli::vector::RuntimeEmbedders;
-use milli::Index;
+use milli::{CreateOrOpen, Index, MustStopProcessing};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -64,7 +65,8 @@ fn main() {
                 Some(path) => TempDir::new_in(path).unwrap(),
                 None => TempDir::new().unwrap(),
             };
-            let index = Index::new(options, tempdir.path(), true).unwrap();
+            let index =
+                Index::new(options, tempdir.path(), CreateOrOpen::create_without_shards()).unwrap();
             let indexer_config = IndexerConfig::default();
 
             std::thread::scope(|s| {
@@ -119,7 +121,9 @@ fn main() {
                                             MissingDocumentPolicy::default(),
                                         )
                                         .unwrap(),
-                                    Either::Right(ids) => indexer.delete_documents(ids),
+                                    Either::Right(ids) => {
+                                        indexer.delete_documents_by_external_ids(ids)
+                                    }
                                 }
                             }
 
@@ -130,8 +134,8 @@ fn main() {
                                     &rtxn,
                                     None,
                                     &mut new_fields_ids_map,
-                                    &|| false,
-                                    Progress::default(),
+                                    &MustStopProcessing::default(),
+                                    Progress::quiet(),
                                     None,
                                 )
                                 .unwrap();
@@ -146,15 +150,26 @@ fn main() {
                                 primary_key,
                                 &document_changes,
                                 embedders,
-                                &|| false,
-                                &Progress::default(),
+                                &MustStopProcessing::default(),
+                                &Progress::quiet(),
+                                &IpPolicy::deny_all_local_ips(),
                                 &Default::default(),
                             )
                             .unwrap();
 
                             // after executing a batch we check if the database is corrupted
-                            let progress = Progress::default();
-                            let res = index.search(&wtxn, &progress).execute().unwrap();
+                            let progress = Progress::quiet();
+                            let fields_ids_map = index.fields_ids_map(&wtxn).unwrap();
+                            let res = index
+                                .search(
+                                    &wtxn,
+                                    "test",
+                                    &fields_ids_map,
+                                    time::OffsetDateTime::now_utc(),
+                                    &progress,
+                                )
+                                .execute()
+                                .unwrap();
                             index.documents(&wtxn, res.documents_ids).unwrap();
                             progression.fetch_add(1, Ordering::Relaxed);
                         }

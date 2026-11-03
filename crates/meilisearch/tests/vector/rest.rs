@@ -1,16 +1,18 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
+use http_client::policy::IpPolicy;
+use http_client::reqwest::{redirect, IntoUrl};
 use meili_snap::{json_string, snapshot};
-use reqwest::IntoUrl;
 use tokio::sync::mpsc;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-use crate::common::Value;
+use crate::common::{Server, Value};
 use crate::json;
-use crate::vector::{get_server_vector, GetAllDocumentsOptions};
+use crate::vector::GetAllDocumentsOptions;
 
 pub async fn create_mock() -> (&'static MockServer, Value) {
     let mock_server = Box::leak(Box::new(MockServer::start().await));
@@ -344,7 +346,7 @@ async fn create_faulty_mock_raw(sender: mpsc::Sender<()>) -> (&'static MockServe
     Mock::given(method("POST"))
         .and(path("/"))
         .respond_with(move |_req: &Request| {
-            let count = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let count = count.fetch_add(1, Ordering::SeqCst);
 
             if count >= 5 {
                 let _ = sender.try_send(());
@@ -372,8 +374,104 @@ async fn create_faulty_mock_raw(sender: mpsc::Sender<()>) -> (&'static MockServe
     (mock_server, embedder_settings)
 }
 
-pub async fn post<T: IntoUrl>(url: T, text: &str) -> reqwest::Result<reqwest::Response> {
-    reqwest::Client::builder().build()?.post(url).json(&json!(text)).send().await
+/// Mock REST embedder that accepts `Authorization: Bearer my-api-key` until `revoked` is set.
+async fn create_mock_with_revocable_key() -> (&'static MockServer, Value, Value, Arc<AtomicBool>) {
+    let mock_server = Box::leak(Box::new(MockServer::start().await));
+    let revoked = Arc::new(AtomicBool::new(false));
+    let revoked_for_handler = revoked.clone();
+
+    const REVOCABLE_API_KEY: &str = "my-api-key";
+    const REVOCABLE_API_KEY_BEARER: &str = "Bearer my-api-key";
+
+    const UNREVOCABLE_API_KEY: &str = "my-super-api-key";
+    const UNREVOCABLE_API_KEY_BEARER: &str = "Bearer my-super-api-key";
+
+    let text_to_embedding: BTreeMap<_, _> = vec![
+        ("kefir", [0.0, 0.0, 0.0]),
+        ("intel", [1.0, 1.0, 1.0]),
+        ("test", [0.5, 0.5, 0.5]),
+        ("toto kefir", [0.0, 0.5, 0.0]),
+        ("toto intel", [1.0, 0.5, 1.0]),
+        ("toto test", [0.5, 1.0, 0.5]),
+    ]
+    .into_iter()
+    .collect();
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(move |req: &Request| {
+            let text_to_embedding = match req.headers.get("Authorization") {
+                Some(api_key) if api_key == UNREVOCABLE_API_KEY_BEARER => &text_to_embedding,
+                Some(api_key)
+                    if api_key != REVOCABLE_API_KEY_BEARER
+                        || revoked_for_handler.load(Ordering::SeqCst) =>
+                {
+                    return ResponseTemplate::new(401).set_body_json(json!({
+                        "error": format!("invalid api key: {}", api_key.to_str().unwrap())
+                    }));
+                }
+                Some(_) => &text_to_embedding,
+                None => {
+                    return ResponseTemplate::new(401)
+                        .set_body_json(json!({"error": "missing Authorization header"}));
+                }
+            };
+
+            let text: String = match req.body_json() {
+                Ok(text) => text,
+                Err(error) => {
+                    return ResponseTemplate::new(400).set_body_json(json!({
+                      "error": format!("Invalid request: {error}")
+                    }));
+                }
+            };
+
+            ResponseTemplate::new(200).set_body_json(
+                json!({ "data": text_to_embedding.get(text.as_str()).unwrap_or(&[99., 99., 99.]) }),
+            )
+        })
+        .mount(mock_server)
+        .await;
+
+    let embedder_settings = json!({
+        "source": "rest",
+        "url": mock_server.uri(),
+        "apiKey": REVOCABLE_API_KEY,
+        "request": "{{text}}",
+        "response": {
+          "data": "{{embedding}}"
+        },
+        "documentTemplate": "{{doc.name}}",
+    });
+
+    let unrevocable_embedder_settings = json!({
+        "source": "rest",
+        "url": mock_server.uri(),
+        "apiKey": UNREVOCABLE_API_KEY,
+        "request": "{{text}}",
+        "response": {
+          "data": "{{embedding}}"
+        },
+        "documentTemplate": "toto {{doc.name}}",
+    });
+
+    (mock_server, embedder_settings, unrevocable_embedder_settings, revoked)
+}
+
+pub async fn post<T: IntoUrl>(
+    url: T,
+    text: &str,
+) -> http_client::reqwest::Result<http_client::reqwest::Response> {
+    http_client::reqwest::Client::builder()
+        .build_with_policies(
+            // NO DANGER: tests
+            IpPolicy::danger_always_allow(),
+            redirect::Policy::default(),
+        )?
+        .post(url)
+        .prepare(|request| request.json(&json!(text)))
+        .send()
+        .await
 }
 
 #[actix_rt::test]
@@ -395,7 +493,7 @@ async fn dummy_testing_the_mock() {
 async fn bad_request() {
     let (mock, _setting) = create_mock().await;
 
-    let server = get_server_vector().await;
+    let server = Server::new().await;
     let index = server.index("doggo");
 
     // No placeholder string appear in the template
@@ -631,7 +729,7 @@ async fn bad_request() {
 async fn bad_response() {
     let (mock, _setting) = create_mock().await;
 
-    let server = get_server_vector().await;
+    let server = Server::new().await;
     let index = server.index("doggo");
 
     // No placeholder string appear in the template
@@ -907,7 +1005,7 @@ async fn bad_response() {
 async fn bad_settings() {
     let (mock, _setting) = create_mock().await;
 
-    let server = get_server_vector().await;
+    let server = Server::new().await;
     let index = server.index("doggo");
 
     let (response, code) = index
@@ -1079,7 +1177,7 @@ async fn bad_settings() {
 #[actix_rt::test]
 async fn add_vector_and_user_provided() {
     let (_mock, setting) = create_mock().await;
-    let server = get_server_vector().await;
+    let server = Server::new().await;
     let index = server.index("doggo");
 
     let (response, code) = index
@@ -1185,7 +1283,7 @@ async fn add_vector_and_user_provided() {
 #[actix_rt::test]
 async fn server_returns_bad_request() {
     let (mock, _setting) = create_mock_multiple().await;
-    let server = get_server_vector().await;
+    let server = Server::new().await;
     let index = server.index("doggo");
 
     let (response, code) = index
@@ -1301,7 +1399,7 @@ async fn server_returns_bad_request() {
 #[actix_rt::test]
 async fn server_returns_bad_response() {
     let (mock, _setting) = create_mock_multiple().await;
-    let server = get_server_vector().await;
+    let server = Server::new().await;
     let index = server.index("doggo");
 
     let (response, code) = index
@@ -1596,7 +1694,7 @@ async fn server_returns_bad_response() {
 #[actix_rt::test]
 async fn server_returns_multiple() {
     let (_mock, setting) = create_mock_multiple().await;
-    let server = get_server_vector().await;
+    let server = Server::new().await;
     let index = server.index("doggo");
 
     let (response, code) = index
@@ -1702,7 +1800,7 @@ async fn server_returns_multiple() {
 #[actix_rt::test]
 async fn server_single_input_returns_in_array() {
     let (_mock, setting) = create_mock_single_response_in_array().await;
-    let server = get_server_vector().await;
+    let server = Server::new().await;
     let index = server.index("doggo");
 
     let (response, code) = index
@@ -1808,7 +1906,7 @@ async fn server_single_input_returns_in_array() {
 #[actix_rt::test]
 async fn server_raw() {
     let (_mock, setting) = create_mock_raw().await;
-    let server = get_server_vector().await;
+    let server = Server::new().await;
     let index = server.index("doggo");
 
     let (response, code) = index
@@ -1915,7 +2013,7 @@ async fn server_raw() {
 async fn server_custom_header() {
     let (mock, setting) = create_mock_raw_with_custom_header().await;
 
-    let server = get_server_vector().await;
+    let server = Server::new().await;
     let index = server.index("doggo");
 
     let (response, code) = index
@@ -2044,7 +2142,7 @@ async fn server_custom_header() {
 #[actix_rt::test]
 async fn searchable_reindex() {
     let (_mock, setting) = create_mock_default_template().await;
-    let server = get_server_vector().await;
+    let server = Server::new().await;
     let index = server.index("doggo");
 
     let (response, code) = index
@@ -2154,7 +2252,7 @@ async fn searchable_reindex() {
 async fn last_error_stats() {
     let (sender, mut receiver) = mpsc::channel(10);
     let (_mock, setting) = create_faulty_mock_raw(sender).await;
-    let server = get_server_vector().await;
+    let server = Server::new().await;
     let index = server.index("doggo");
 
     let (response, code) = index
@@ -2218,4 +2316,165 @@ async fn last_error_stats() {
       "batchStrategy": "batched all enqueued tasks"
     }
     "#);
+}
+
+#[actix_rt::test]
+async fn revoked_api_key() {
+    let (_mock, setting, unrevocable_settings, revoked) = create_mock_with_revocable_key().await;
+    let server = Server::new().await;
+    let index = server.index("doggo");
+
+    let (response, code) = index
+        .update_settings(json!({
+          "embedders": {
+              "rest": setting,
+          },
+        }))
+        .await;
+    snapshot!(code, @"202 Accepted");
+    let task = server.wait_task(response.uid()).await;
+    snapshot!(task["status"], @r###""succeeded""###);
+
+    let (value, code) = index.add_documents(json!([{"id": 0, "name": "kefir"}]), None).await;
+    snapshot!(code, @"202 Accepted");
+    let task = server.wait_task(value.uid()).await;
+    snapshot!(task["status"], @r###""succeeded""###);
+
+    revoked.store(true, Ordering::SeqCst);
+
+    let (value, code) = index.add_documents(json!([{"id": 1, "name": "intel"}]), None).await;
+    snapshot!(code, @"202 Accepted");
+    let task = server.wait_task(value.uid()).await;
+    snapshot!(task, @r###"
+    {
+      "uid": "[uid]",
+      "batchUid": "[batch_uid]",
+      "indexUid": "doggo",
+      "status": "failed",
+      "type": "documentAdditionOrUpdate",
+      "canceledBy": null,
+      "details": {
+        "receivedDocuments": 1,
+        "indexedDocuments": 0
+      },
+      "error": {
+        "message": "Index `doggo`: While embedding documents for embedder `rest`: user error: could not authenticate against embedding server\n  - server replied with `{\"error\":\"invalid api key: Bearer my-api-key\"}`\n  - Hint: Check the `apiKey` parameter in the embedder configuration",
+        "code": "vector_embedding_error",
+        "type": "invalid_request",
+        "link": "https://docs.meilisearch.com/errors#vector_embedding_error"
+      },
+      "duration": "[duration]",
+      "enqueuedAt": "[date]",
+      "startedAt": "[date]",
+      "finishedAt": "[date]"
+    }
+    "###);
+
+    let (response, code) = index
+        .update_settings(json!({
+          "embedders": {
+            "rest": unrevocable_settings,
+        }
+        }))
+        .await;
+    snapshot!(code, @"202 Accepted");
+    let task = server.wait_task(response.uid()).await;
+    snapshot!(task, @r###"
+    {
+      "uid": "[uid]",
+      "batchUid": "[batch_uid]",
+      "indexUid": "doggo",
+      "status": "succeeded",
+      "type": "settingsUpdate",
+      "canceledBy": null,
+      "details": {
+        "embedders": {
+          "rest": {
+            "source": "rest",
+            "apiKey": "myXXXX...",
+            "documentTemplate": "toto {{doc.name}}",
+            "url": "[url]",
+            "request": "{{text}}",
+            "response": {
+              "data": "{{embedding}}"
+            }
+          }
+        }
+      },
+      "error": null,
+      "duration": "[duration]",
+      "enqueuedAt": "[date]",
+      "startedAt": "[date]",
+      "finishedAt": "[date]"
+    }
+    "###);
+
+    let (value, code) = index.add_documents(json!([{"id": 1, "name": "intel"}]), None).await;
+    snapshot!(code, @"202 Accepted");
+    let task = server.wait_task(value.uid()).await;
+    snapshot!(task, @r###"
+    {
+      "uid": "[uid]",
+      "batchUid": "[batch_uid]",
+      "indexUid": "doggo",
+      "status": "succeeded",
+      "type": "documentAdditionOrUpdate",
+      "canceledBy": null,
+      "details": {
+        "receivedDocuments": 1,
+        "indexedDocuments": 1
+      },
+      "error": null,
+      "duration": "[duration]",
+      "enqueuedAt": "[date]",
+      "startedAt": "[date]",
+      "finishedAt": "[date]"
+    }
+    "###);
+
+    // should return the new embedding
+    let (documents, _code) = index
+        .get_all_documents(GetAllDocumentsOptions { retrieve_vectors: true, ..Default::default() })
+        .await;
+    snapshot!(json_string!(documents), @r###"
+    {
+      "results": [
+        {
+          "id": 0,
+          "name": "kefir",
+          "_vectors": {
+            "rest": {
+              "embeddings": [
+                [
+                  0.0,
+                  0.5,
+                  0.0
+                ]
+              ],
+              "regenerate": true
+            }
+          }
+        },
+        {
+          "id": 1,
+          "name": "intel",
+          "_vectors": {
+            "rest": {
+              "embeddings": [
+                [
+                  1.0,
+                  0.5,
+                  1.0
+                ]
+              ],
+              "regenerate": true
+            }
+          }
+        }
+      ],
+      "offset": 0,
+      "limit": 20,
+      "total": 2
+    }
+    "###);
 }

@@ -1,17 +1,20 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::sync::RwLock;
 
 use bumpalo::Bump;
 use bumparaw_collections::RawMap;
 use heed::{RoTxn, WithoutTls};
+use permissive_json_pointer::SPLIT_SYMBOL;
 use rustc_hash::FxBuildHasher;
 use serde_json::value::RawValue;
 
 use super::vector_document::VectorDocument;
 use super::{KvReaderFieldId, KvWriterFieldId};
 use crate::constants::{
-    RESERVED_GEOJSON_FIELD_NAME, RESERVED_GEO_FIELD_NAME, RESERVED_VECTORS_FIELD_NAME,
+    RESERVED_GEOJSON_FIELD_NAME, RESERVED_GEO_FIELD_NAME, RESERVED_GEO_LAT_FIELD_NAME,
+    RESERVED_GEO_LNG_FIELD_NAME, RESERVED_VECTORS_FIELD_NAME,
 };
 use crate::documents::FieldIdMapper;
 use crate::update::del_add::KvReaderDelAdd;
@@ -303,7 +306,7 @@ impl<'d, 'doc: 'd, 't: 'd, Mapper: FieldIdMapper> Document<'d>
     }
 }
 
-impl<'doc, D> Document<'doc> for &D
+impl<'doc, D: ?Sized> Document<'doc> for &D
 where
     D: Document<'doc>,
 {
@@ -332,6 +335,51 @@ where
     }
 }
 
+fn parse_raw_value<'de, 'bump: 'de>(
+    raw_value: &'de RawValue,
+    alloc: &'bump Bump,
+) -> Result<bumparaw_collections::Value<'de>> {
+    Ok(bumparaw_collections::Value::from_raw_value(raw_value, alloc)
+        .map_err(InternalError::SerdeJson)?)
+}
+
+fn find_subfields(
+    value: bumparaw_collections::Value<'_>,
+    field_buf: &mut bumpalo::collections::String<'_>,
+    fields_ids_map: &mut GlobalFieldsIdsMap<'_>,
+    alloc: &Bump,
+) -> Result<()> {
+    match value {
+        bumparaw_collections::Value::Array(raw_vec) => {
+            for value in raw_vec {
+                let value = parse_raw_value(value, alloc)?;
+                find_subfields(value, field_buf, fields_ids_map, alloc)?;
+            }
+        }
+        bumparaw_collections::Value::Object(raw_map) => {
+            for (subfield, value) in raw_map {
+                let current_pos = field_buf.len();
+                {
+                    // unwrap: writing to a string won't fail
+                    write!(field_buf, "{SPLIT_SYMBOL}{subfield}").unwrap();
+
+                    fields_ids_map
+                        .id_or_insert(field_buf)
+                        .ok_or(UserError::AttributeLimitReached)?;
+
+                    dbg!(&field_buf);
+
+                    let value = parse_raw_value(value, alloc)?;
+                    find_subfields(value, field_buf, fields_ids_map, alloc)?;
+                }
+                field_buf.truncate(current_pos);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Turn this document into an obkv, whose fields are indexed by the provided `FieldIdMapper`.
 ///
 /// The produced obkv is suitable for storing into the documents DB, meaning:
@@ -347,6 +395,7 @@ pub fn write_to_obkv<'s, 'a, 'map, 'buffer>(
     document: &'s impl Document<'s>,
     vector_document: Option<&'s impl VectorDocument<'s>>,
     embedder_actions: &'a BTreeMap<String, EmbedderAction>,
+    iter_subfields: bool,
     fields_ids_map: &'a mut GlobalFieldsIdsMap<'map>,
     mut document_buffer: &'a mut bumpalo::collections::Vec<'buffer, u8>,
 ) -> Result<&'a KvReaderFieldId>
@@ -355,6 +404,9 @@ where
 {
     // will be used in 'inject_vectors
     let vectors_value: Box<RawValue>;
+
+    let doc_alloc = document_buffer.bump();
+    let mut field_buffer = bumpalo::collections::String::new_in(doc_alloc);
 
     document_buffer.clear();
     let mut unordered_field_buffer = Vec::new();
@@ -366,6 +418,14 @@ where
         let (field_name, value) = res?;
         let field_id =
             fields_ids_map.id_or_insert(field_name).ok_or(UserError::AttributeLimitReached)?;
+
+        if iter_subfields {
+            field_buffer.clear();
+            field_buffer.push_str(field_name);
+            let value = parse_raw_value(value, doc_alloc)?;
+            find_subfields(value, &mut field_buffer, fields_ids_map, doc_alloc)?;
+        }
+
         unordered_field_buffer.push((field_id, value));
     }
 
@@ -427,8 +487,12 @@ where
         let fid = fields_ids_map
             .id_or_insert(RESERVED_GEO_FIELD_NAME)
             .ok_or(UserError::AttributeLimitReached)?;
-        fields_ids_map.id_or_insert("_geo.lat").ok_or(UserError::AttributeLimitReached)?;
-        fields_ids_map.id_or_insert("_geo.lng").ok_or(UserError::AttributeLimitReached)?;
+        fields_ids_map
+            .id_or_insert(RESERVED_GEO_LAT_FIELD_NAME)
+            .ok_or(UserError::AttributeLimitReached)?;
+        fields_ids_map
+            .id_or_insert(RESERVED_GEO_LNG_FIELD_NAME)
+            .ok_or(UserError::AttributeLimitReached)?;
         unordered_field_buffer.push((fid, geo_value));
     }
 
@@ -472,6 +536,35 @@ impl<'doc> Versions<'doc> {
 
     pub fn single(version: RawMap<'doc, FxBuildHasher>) -> Self {
         Self { data: version }
+    }
+
+    pub fn empty(doc_alloc: &'doc Bump) -> Self {
+        Self { data: bumparaw_collections::RawMap::with_hasher_in(FxBuildHasher, doc_alloc) }
+    }
+
+    /// Inserts a new (field, T). This serializes T in JSON inside of a buffer newly allocated in the arena.
+    ///
+    /// Errors if there is an error while serializing `value` to JSON, or deserializing the serialized `value` to a `RawValue`.
+    pub fn insert_top_level_field_value<T: serde::Serialize>(
+        &mut self,
+        field: &'doc str,
+        value: &T,
+    ) -> Result<Option<&'doc RawValue>, serde_json::Error> {
+        let bump = self.data.bump();
+        let mut vec = bumpalo::collections::Vec::new_in(bump);
+        serde_json::to_writer(&mut vec, value)?;
+        let buf = vec.into_bump_slice();
+        let value = serde_json::from_slice(buf)?;
+        Ok(self.insert_top_level_field_raw(field, value))
+    }
+
+    /// Inserts a new (field, value). This does not allocate.
+    pub fn insert_top_level_field_raw(
+        &mut self,
+        field: &'doc str,
+        value: &'doc RawValue,
+    ) -> Option<&'doc RawValue> {
+        self.data.insert(field, value)
     }
 
     pub fn iter_top_level_fields(&self) -> impl Iterator<Item = (&'doc str, &'doc RawValue)> + '_ {
@@ -751,5 +844,51 @@ impl<
             data,
             doc_allocs,
         })
+    }
+}
+
+impl<'doc> Document<'doc> for RawMap<'doc> {
+    fn iter_top_level_fields(&self) -> impl Iterator<Item = Result<(&'doc str, &'doc RawValue)>> {
+        self.iter().filter_map(|(k, v)| {
+            if k == RESERVED_VECTORS_FIELD_NAME
+                || k == RESERVED_GEO_FIELD_NAME
+                || k == RESERVED_GEOJSON_FIELD_NAME
+            {
+                return None;
+            }
+
+            Some(Ok((k, v)))
+        })
+    }
+
+    fn top_level_fields_count(&self) -> usize {
+        let has_vectors_field = self.vectors_field().unwrap_or(None).is_some();
+        let has_geo_field = self.geo_field().unwrap_or(None).is_some();
+        let has_geojson_field = self.geojson_field().unwrap_or(None).is_some();
+        let count = self.len();
+
+        count - has_vectors_field as usize - has_geo_field as usize - has_geojson_field as usize
+    }
+
+    fn top_level_field(&self, k: &str) -> Result<Option<&'doc RawValue>> {
+        if k == RESERVED_VECTORS_FIELD_NAME
+            || k == RESERVED_GEO_FIELD_NAME
+            || k == RESERVED_GEOJSON_FIELD_NAME
+        {
+            return Ok(None);
+        }
+        Ok(self.get(k))
+    }
+
+    fn vectors_field(&self) -> Result<Option<&'doc RawValue>> {
+        Ok(self.get(RESERVED_VECTORS_FIELD_NAME))
+    }
+
+    fn geo_field(&self) -> Result<Option<&'doc RawValue>> {
+        Ok(self.get(RESERVED_GEO_FIELD_NAME))
+    }
+
+    fn geojson_field(&self) -> Result<Option<&'doc RawValue>> {
+        Ok(self.get(RESERVED_GEOJSON_FIELD_NAME))
     }
 }

@@ -1,29 +1,42 @@
+use std::cell::Cell;
 use std::fmt;
 use std::sync::Arc;
 
 use charabia::Language;
+use itertools::Itertools;
 use levenshtein_automata::{LevenshteinAutomatonBuilder as LevBuilder, DFA};
-use once_cell::sync::Lazy;
 use roaring::bitmap::RoaringBitmap;
+use roaring::MultiOps;
+use std::sync::LazyLock;
+use time::OffsetDateTime;
 
-pub use self::facet::{FacetDistribution, Filter, OrderBy, DEFAULT_VALUES_PER_FACET};
+pub use self::facet::{
+    serialize_index_filter_to_filter_string, FacetDistribution, Filter, IndexFilter, OrderBy,
+    DEFAULT_VALUES_PER_FACET,
+};
 pub use self::new::matches::{FormatOptions, MatchBounds, MatcherBuilder, MatchingWords};
 use self::new::{execute_vector_search, PartialSearchResult, VectorStoreStats};
 use crate::documents::GeoSortParameter;
+use crate::dynamic_search_rules::{ConditionOutcomes, DsrFuel, DynamicSearchRules, RulePreview};
 use crate::filterable_attributes_rules::{filtered_matching_patterns, matching_features};
 use crate::index::MatchingStrategy;
 use crate::progress::Progress;
-use crate::score_details::{ScoreDetails, ScoringStrategy};
+use crate::score_details::{self, ScoreDetails, ScoringStrategy, WeightedScoreValue};
+use crate::search::new::{
+    distinct_fid, distinct_single_docid, extract_tokens, resolve_negative_phrases,
+    resolve_negative_words, ExtractedTokens, QueryGraph,
+};
+use crate::search::steps::RetrieveIndexDataStep;
 use crate::vector::{Embedder, Embedding};
 use crate::{
     execute_search, filtered_universe, AscDesc, Deadline, DefaultSearchLogger, DocumentId, Error,
-    Index, Result, SearchContext, UserError,
+    FieldsIdsMap, Index, Position, Result, SearchContext, UserError,
 };
 
 // Building these factories is not free.
-static LEVDIST0: Lazy<LevBuilder> = Lazy::new(|| LevBuilder::new(0, true));
-static LEVDIST1: Lazy<LevBuilder> = Lazy::new(|| LevBuilder::new(1, true));
-static LEVDIST2: Lazy<LevBuilder> = Lazy::new(|| LevBuilder::new(2, true));
+static LEVDIST0: LazyLock<LevBuilder> = LazyLock::new(|| LevBuilder::new(0, true));
+static LEVDIST1: LazyLock<LevBuilder> = LazyLock::new(|| LevBuilder::new(1, true));
+static LEVDIST2: LazyLock<LevBuilder> = LazyLock::new(|| LevBuilder::new(2, true));
 
 pub mod facet;
 mod fst_utils;
@@ -41,10 +54,98 @@ pub struct SemanticSearch {
     quantized: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinDoc {
+    pub position: Position,
+    pub precedence: Precedence,
+    pub id: DocumentId,
+    pub rule_uid: String,
+}
+
+impl Pin for PinDoc {
+    type Id = DocumentId;
+
+    fn id(&self) -> Self::Id {
+        self.id
+    }
+
+    fn position(&self) -> u32 {
+        self.position
+    }
+
+    fn precedence(&self) -> Precedence {
+        self.precedence
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScaleDocs {
+    pub docs: RoaringBitmap,
+    pub weight: f64,
+    pub rule_uid: String,
+}
+
+pub trait Pin {
+    type Id;
+    fn id(&self) -> Self::Id;
+
+    fn position(&self) -> u32;
+    fn precedence(&self) -> Precedence;
+
+    fn sort(pins: &mut Vec<Self>)
+    where
+        Self: Sized,
+    {
+        pins.sort_unstable_by_key(|item| (item.position(), item.precedence()));
+    }
+
+    fn dedup(pins: &mut Vec<Self>)
+    where
+        Self: Sized,
+        Self::Id: PartialEq + PartialOrd + Ord,
+    {
+        pins.sort_unstable_by_key(|item| (item.id(), item.precedence(), item.position()));
+        pins.dedup_by_key(|item| item.id());
+    }
+
+    fn dedup_and_sort(pins: &mut Vec<Self>)
+    where
+        Self: Sized,
+        Self::Id: PartialEq + PartialOrd + Ord,
+    {
+        Self::dedup(pins);
+        Self::sort(pins);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Precedence(pub Option<u64>);
+
+impl PartialOrd for Precedence {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Overrides the natural order of Option such that None is considered greater than Some rather than Less
+///
+/// When both options are Some, use the regular order.
+impl Ord for Precedence {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering::*;
+        match (self.0, other.0) {
+            (None, None) => Equal,
+            (None, Some(_)) => Greater,
+            (Some(_), None) => Less,
+            (Some(left), Some(right)) => left.cmp(&right),
+        }
+    }
+}
+
 pub struct Search<'a> {
     query: Option<String>,
     // this should be linked to the String in the query
-    filter: Option<Filter<'a>>,
+    filter: Option<IndexFilter>,
     offset: usize,
     limit: usize,
     sort_criteria: Option<Vec<AscDesc>>,
@@ -59,15 +160,28 @@ pub struct Search<'a> {
     max_total_hits: Option<usize>,
     rtxn: &'a heed::RoTxn<'a>,
     index: &'a Index,
+    fields_ids_map: &'a FieldsIdsMap,
+    index_uid: &'a str,
+    before_search: OffsetDateTime,
     semantic: Option<SemanticSearch>,
     deadline: Deadline,
     ranking_score_threshold: Option<f64>,
     locales: Option<Vec<Language>>,
     progress: &'a Progress,
+    dynamic_search_rules:
+        Option<(Option<&'a DynamicSearchRules>, DsrFuel, Option<&'a RulePreview>)>,
+    candidates: Option<&'a RoaringBitmap>,
 }
 
 impl<'a> Search<'a> {
-    pub fn new(rtxn: &'a heed::RoTxn<'a>, index: &'a Index, progress: &'a Progress) -> Search<'a> {
+    pub fn new(
+        rtxn: &'a heed::RoTxn<'a>,
+        index: &'a Index,
+        fields_ids_map: &'a FieldsIdsMap,
+        index_uid: &'a str,
+        before_search: OffsetDateTime,
+        progress: &'a Progress,
+    ) -> Search<'a> {
         Search {
             query: None,
             filter: None,
@@ -85,11 +199,16 @@ impl<'a> Search<'a> {
             words_limit: 10,
             rtxn,
             index,
+            fields_ids_map,
+            index_uid,
+            before_search,
             semantic: None,
             locales: None,
             deadline: Deadline::never(),
             ranking_score_threshold: None,
             progress,
+            dynamic_search_rules: None,
+            candidates: None,
         }
     }
 
@@ -150,8 +269,8 @@ impl<'a> Search<'a> {
         self
     }
 
-    pub fn filter(&mut self, condition: Filter<'a>) -> &mut Search<'a> {
-        self.filter = Some(condition);
+    pub fn filter(&mut self, condition: Option<IndexFilter>) -> &mut Search<'a> {
+        self.filter = condition;
         self
     }
 
@@ -199,21 +318,69 @@ impl<'a> Search<'a> {
         self
     }
 
-    pub fn execute_for_candidates(&self, has_vector_search: bool) -> Result<RoaringBitmap> {
-        if has_vector_search {
-            let ctx = SearchContext::new(self.index, self.rtxn)?;
-            filtered_universe(ctx.index, ctx.txn, &self.filter, self.progress)
+    pub fn dynamic_search_rules(
+        &mut self,
+        dynamic_search_rules: Option<&'a DynamicSearchRules>,
+        fuel: DsrFuel,
+        rule_preview: Option<&'a RulePreview>,
+    ) -> &mut Search<'a> {
+        self.dynamic_search_rules = Some((dynamic_search_rules, fuel, rule_preview));
+        self
+    }
+
+    /// Limit the results to **at most** candidates.
+    ///
+    /// If there is a specified filter, it is applied on top of the candidates.
+    pub fn candidates(&mut self, candidates: &'a RoaringBitmap) -> &mut Search<'a> {
+        self.candidates = Some(candidates);
+        self
+    }
+
+    pub fn index_uid(&self) -> &'a str {
+        self.index_uid
+    }
+
+    pub fn execute_for_candidates(&self, is_hybrid_kind: bool) -> Result<RoaringBitmap> {
+        let has_vector = is_hybrid_kind || {
+            self.semantic.as_ref().and_then(|semantic| semantic.vector.as_ref()).is_some()
+        };
+
+        if has_vector {
+            let ctx = SearchContext::new(
+                self.index,
+                self.rtxn,
+                self.fields_ids_map,
+                self.index_uid,
+                self.before_search,
+            )?;
+            filtered_universe(
+                ctx.index,
+                ctx.txn,
+                self.fields_ids_map,
+                &self.filter,
+                self.candidates,
+                self.progress,
+            )
         } else {
             Ok(self.execute()?.candidates)
         }
     }
 
     pub fn execute(&self) -> Result<SearchResult> {
-        let mut ctx = SearchContext::new(self.index, self.rtxn)?;
+        let mut ctx = SearchContext::new(
+            self.index,
+            self.rtxn,
+            self.fields_ids_map,
+            self.index_uid,
+            self.before_search,
+        )?;
 
         if let Some(searchable_attributes) = self.searchable_attributes {
             ctx.attributes_to_search_on(searchable_attributes)?;
         }
+
+        let query_vector =
+            self.semantic.as_ref().and_then(|semantic| semantic.vector.as_ref()).cloned();
 
         if let Some(distinct) = &self.distinct {
             let filterable_fields = ctx.index.filterable_attributes_rules(ctx.txn)?;
@@ -243,68 +410,106 @@ impl<'a> Search<'a> {
             }
         }
 
-        let universe = filtered_universe(ctx.index, ctx.txn, &self.filter, self.progress)?;
-        let mut query_vector = None;
-        let PartialSearchResult {
-            located_query_terms,
-            candidates,
-            documents_ids,
-            document_scores,
-            degraded,
+        let mut universe = filtered_universe(
+            ctx.index,
+            ctx.txn,
+            self.fields_ids_map,
+            &self.filter,
+            self.candidates,
+            self.progress,
+        )?;
+
+        let ResolvedQuery {
+            query_graph_terms,
+            pins,
+            mut scales,
             used_negative_operator,
-        } = match self.semantic.as_ref() {
-            Some(SemanticSearch {
-                vector: Some(vector),
-                embedder_name,
-                embedder,
-                quantized,
-                media: _,
-            }) => {
-                if self.retrieve_vectors {
-                    query_vector = Some(vector.clone());
-                }
-                execute_vector_search(
-                    &mut ctx,
-                    vector,
-                    self.scoring_strategy,
-                    self.exhaustive_number_hits,
-                    self.max_total_hits,
-                    universe,
-                    &self.sort_criteria,
-                    &self.distinct,
-                    self.geo_param,
-                    self.offset,
-                    self.limit,
-                    embedder_name,
-                    embedder,
-                    *quantized,
-                    self.deadline.clone(),
-                    self.ranking_score_threshold,
-                    self.progress,
-                )?
+            inline_rule_condition_outcomes,
+        } = self.resolve_query(&mut ctx, self.filter.as_ref(), &mut universe)?;
+
+        let (query_graph, located_query_terms) = query_graph_terms.unzip();
+
+        // remove 0-weight scale operations (hide operations), removing corresponding documents from the universe
+        scales.retain(|scale| {
+            if scale.weight != 0.0 {
+                true
+            } else {
+                universe -= &scale.docs;
+                false
             }
-            _ => execute_search(
-                &mut ctx,
-                self.query.as_deref(),
-                self.terms_matching_strategy,
-                self.scoring_strategy,
-                self.exhaustive_number_hits,
-                self.max_total_hits,
-                universe,
-                &self.sort_criteria,
-                &self.distinct,
-                self.geo_param,
-                self.offset,
-                self.limit,
-                Some(self.words_limit),
-                &mut DefaultSearchLogger,
-                &mut DefaultSearchLogger,
-                self.deadline.clone(),
-                self.ranking_score_threshold,
-                self.locales.as_ref(),
-                self.progress,
-            )?,
-        };
+        });
+
+        // whether we can use the original (limit, offset) or if we need to turn it into (limit+offset, 0).
+        // whenever there are pins or scales, we'll need to merge multiple lists of results
+        // and we don't know the actual position of hits before merging, so we cannot skip `offset`.
+
+        let can_skip_hits_internally = pins.is_empty() && scales.is_empty();
+
+        let PartialSearchResult { candidates, documents_ids, document_scores, degraded } =
+            if can_skip_hits_internally {
+                // fixme: repeated in `else` case because we don't have if let chains before edition 2024
+                self.execute_single_search(
+                    &mut ctx,
+                    universe,
+                    query_graph.as_ref(),
+                    can_skip_hits_internally,
+                )?
+            } else if let Some(mut fuel) =
+                self.dynamic_search_rules.as_ref().map(|(_, fuel, _)| *fuel)
+            {
+                let mut partial_results = Vec::new();
+                'scales: for k in (1..=(scales.len())).rev() {
+                    for combination in scales.iter().combinations(k) {
+                        let scale_universe =
+                            MultiOps::intersection(combination.iter().map(|c| &c.docs)) & &universe;
+
+                        let weight_rules: Vec<_> = combination
+                            .iter()
+                            .map(|scale| score_details::ScaleAction {
+                                weight: scale.weight,
+                                rule_uid: scale.rule_uid.clone(),
+                            })
+                            .collect();
+
+                        let partial_result: PartialSearchResult = self.execute_single_search(
+                            &mut ctx,
+                            scale_universe,
+                            query_graph.as_ref(),
+                            can_skip_hits_internally,
+                        )?;
+                        universe -= &partial_result.candidates;
+                        let degraded = partial_result.degraded;
+                        partial_results.push((partial_result, weight_rules));
+                        if fuel.consume_scale_combination().is_break() {
+                            break 'scales;
+                        }
+                        if degraded || universe.is_empty() {
+                            break 'scales;
+                        }
+                    }
+                }
+
+                if !universe.is_empty() {
+                    let partial_result = self.execute_single_search(
+                        &mut ctx,
+                        universe,
+                        query_graph.as_ref(),
+                        can_skip_hits_internally,
+                    )?;
+
+                    partial_results.push((partial_result, vec![]));
+                }
+
+                self.merge_partial_results(&ctx, partial_results, pins)?
+            } else {
+                // fixme: repeated from first `if` case because we don't have if let chains before edition 2024
+                self.execute_single_search(
+                    &mut ctx,
+                    universe,
+                    query_graph.as_ref(),
+                    can_skip_hits_internally,
+                )?
+            };
 
         if let Some(VectorStoreStats { total_time, total_queries, total_results }) =
             ctx.vector_store_stats
@@ -326,7 +531,239 @@ impl<'a> Search<'a> {
             degraded,
             used_negative_operator,
             query_vector,
+            inline_rule_condition_outcomes,
         })
+    }
+
+    fn execute_single_search(
+        &self,
+        ctx: &mut SearchContext<'_>,
+        universe: RoaringBitmap,
+        query_graph: Option<&QueryGraph>,
+        can_skip: bool,
+    ) -> Result<PartialSearchResult, Error> {
+        let limit = if can_skip { self.limit } else { self.limit + self.offset };
+        let offset = if can_skip { self.offset } else { 0 };
+
+        match self.semantic.as_ref() {
+            Some(SemanticSearch {
+                vector: Some(vector),
+                embedder_name,
+                embedder,
+                quantized,
+                media: _,
+            }) => execute_vector_search(
+                ctx,
+                vector,
+                self.scoring_strategy,
+                self.exhaustive_number_hits,
+                self.max_total_hits,
+                universe,
+                &self.sort_criteria,
+                &self.distinct,
+                self.geo_param,
+                offset,
+                limit,
+                embedder_name,
+                embedder,
+                *quantized,
+                self.deadline.clone(),
+                self.ranking_score_threshold,
+                self.progress,
+            ),
+            _ => execute_search(
+                ctx,
+                query_graph,
+                self.terms_matching_strategy,
+                self.scoring_strategy,
+                self.exhaustive_number_hits,
+                self.max_total_hits,
+                universe,
+                &self.sort_criteria,
+                &self.distinct,
+                self.geo_param,
+                offset,
+                limit,
+                &mut DefaultSearchLogger,
+                &mut DefaultSearchLogger,
+                self.deadline.clone(),
+                self.ranking_score_threshold,
+                self.progress,
+            ),
+        }
+    }
+
+    pub fn resolve_query(
+        &self,
+        ctx: &mut SearchContext<'_>,
+        filter: Option<&IndexFilter>,
+        universe: &mut RoaringBitmap,
+    ) -> Result<ResolvedQuery, Error> {
+        let mut used_negative_operator = false;
+
+        let mut ignored = RoaringBitmap::new();
+
+        let query_graph_terms = if let Some(query) =
+            self.query.as_deref().filter(|q| !q.trim().is_empty())
+        {
+            let _step = self.progress.update_progress_scoped(RetrieveIndexDataStep::TokenizeQuery);
+
+            let ExtractedTokens { query_terms, graph, negative_words, negative_phrases } =
+                extract_tokens(ctx, query, Some(self.words_limit), self.locales.as_ref())?;
+
+            used_negative_operator = !negative_words.is_empty() || !negative_phrases.is_empty();
+
+            ignored |= resolve_negative_words(ctx, Some(&*universe), &negative_words)?;
+            ignored |= resolve_negative_phrases(ctx, &negative_phrases)?;
+
+            if query_terms.is_empty() {
+                // Do a placeholder search instead
+                None
+            } else {
+                Some((graph, query_terms))
+            }
+        } else {
+            None
+        };
+
+        let (pins, scales, inline_rule_condition_outcomes) = self
+            .dynamic_search_rules
+            .map(|(dsrs, fuel, preview)| {
+                DynamicSearchRules::resolve_actions(
+                    dsrs,
+                    query_graph_terms.as_ref().map(|(_, terms)| terms.as_slice()).unwrap_or(&[]),
+                    filter,
+                    universe,
+                    ctx,
+                    fuel,
+                    preview,
+                )
+            })
+            .transpose()?
+            .unwrap_or_default();
+
+        *universe -= ignored;
+
+        Ok(ResolvedQuery {
+            query_graph_terms,
+            pins,
+            scales,
+            used_negative_operator,
+            inline_rule_condition_outcomes,
+        })
+    }
+
+    /// Merge the hits in `partial_results` depending on their weight and score details, inject pins, and produce
+    /// a `PartialSearchResult` with the merged hits and merged metadata
+    ///
+    /// also reapplies distinct because any sharded application must happen here again
+    fn merge_partial_results(
+        &self,
+        ctx: &SearchContext<'_>,
+        partial_results: Vec<(PartialSearchResult, Vec<score_details::ScaleAction>)>,
+        pins: Vec<PinDoc>,
+    ) -> Result<PartialSearchResult> {
+        let distinct_fid =
+            distinct_fid(self.distinct.as_deref(), ctx.index, ctx.txn, ctx.fields_ids_map)?;
+
+        let mut candidates =
+            MultiOps::union(partial_results.iter().map(|(result, _)| &result.candidates));
+
+        let degraded = partial_results.iter().any(|(result, _)| result.degraded);
+
+        let mut indistinct = RoaringBitmap::new();
+        let organic_it = itertools::kmerge_by(
+            partial_results.into_iter().map(|(result, actions)| {
+                result
+                    .documents_ids
+                    .into_iter()
+                    .zip(result.document_scores)
+                    .zip(std::iter::repeat(actions))
+            }),
+            |left: &((u32, Vec<ScoreDetails>), Vec<score_details::ScaleAction>),
+             right: &((u32, Vec<ScoreDetails>), Vec<score_details::ScaleAction>)| {
+                let ((_, left_scores), left_actions) = left;
+                let left_weight = score_details::ScaleAction::total_weight(left_actions);
+
+                let ((_, right_scores), right_actions) = right;
+                let right_weight = score_details::ScaleAction::total_weight(right_actions);
+
+                let left = ScoreDetails::weighted_score_values(left_scores.iter(), left_weight);
+                let right = ScoreDetails::weighted_score_values(right_scores.iter(), right_weight);
+
+                // is_ge because the greater score goes first
+                WeightedScoreValue::compare_partial(left, right).is_some_and(|order| order.is_ge())
+            },
+        )
+        .filter_map(|((id, mut scores), actions)| {
+            // rejects indistinct docs
+            if indistinct.contains(id) {
+                return None;
+            }
+
+            // populate indistinct docs
+            if let Some(distinct_fid) = &distinct_fid {
+                if let Err(err) =
+                    distinct_single_docid(ctx.index, ctx.txn, *distinct_fid, id, &mut indistinct)
+                {
+                    return Some(Err(err));
+                }
+            }
+
+            // insert the scale detail: this will be used by federated search to take the weight into account when comparing scores
+            if !actions.is_empty() {
+                scores.insert(0, ScoreDetails::Scale { actions });
+            }
+
+            Some(Ok((id, scores)))
+        });
+
+        // any successful addition to the list of documents will increment the rank
+        // we use the rank to decide whether we should take a pin or an organic result.
+        let rank = Cell::new(0u32);
+
+        let doc_it = itertools::merge_join_by(organic_it, pins.iter(), |_, right| {
+            right.position > rank.get()
+        })
+        .map(|doc| {
+            rank.update(|rank| rank + 1);
+
+            match doc {
+                either::Either::Left(result) => result,
+                either::Either::Right(PinDoc {
+                    position,
+                    precedence: Precedence(precedence),
+                    id,
+                    rule_uid,
+                }) => Ok((
+                    *id,
+                    vec![ScoreDetails::Pin {
+                        position: *position,
+                        precedence: *precedence,
+                        rule_uid: rule_uid.clone(),
+                    }],
+                )),
+            }
+        });
+
+        let res: Result<(Vec<_>, Vec<_>), _> = doc_it.skip(self.offset).take(self.limit).collect();
+
+        // remove excluded candidates from universe
+        // this must be done after `organic_it` is consumed to prevent the double borrow of `indistinct` (and make sure it has its last value)
+        candidates -= &indistinct;
+
+        // pinned docs are always in candidates
+        //
+        // order matters: pinned docs could be indistinct docs, we decide to always pin them anyway
+        // should we decide differently, we should reject indistinct docs in `doc_it` to also reject pins,
+        // and add the pins to candidates before removing indistinct docs.
+        for PinDoc { id, position: _, precedence: _, rule_uid: _ } in &pins {
+            candidates.insert(*id);
+        }
+
+        let (documents_ids, document_scores) = res?;
+
+        Ok(PartialSearchResult { candidates, documents_ids, document_scores, degraded })
     }
 }
 
@@ -349,11 +786,16 @@ impl fmt::Debug for Search<'_> {
             max_total_hits,
             rtxn: _,
             index: _,
+            fields_ids_map: _,
+            index_uid: _,
+            before_search: _,
             semantic,
             deadline,
             ranking_score_threshold,
             locales,
+            candidates,
             progress: _,
+            dynamic_search_rules: _,
         } = self;
         f.debug_struct("Search")
             .field("query", query)
@@ -377,8 +819,17 @@ impl fmt::Debug for Search<'_> {
             .field("deadline", deadline)
             .field("ranking_score_threshold", ranking_score_threshold)
             .field("locales", locales)
+            .field("candidates", candidates)
             .finish()
     }
+}
+
+pub struct ResolvedQuery {
+    pub query_graph_terms: Option<(QueryGraph, Vec<new::LocatedQueryTerm>)>,
+    pub pins: Vec<PinDoc>,
+    pub scales: Vec<ScaleDocs>,
+    pub used_negative_operator: bool,
+    pub inline_rule_condition_outcomes: Option<ConditionOutcomes>,
 }
 
 #[derive(Default, Debug)]
@@ -390,6 +841,7 @@ pub struct SearchResult {
     pub degraded: bool,
     pub used_negative_operator: bool,
     pub query_vector: Option<Embedding>,
+    pub inline_rule_condition_outcomes: Option<ConditionOutcomes>,
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -434,6 +886,55 @@ pub fn build_dfa(word: &str, typos: u8, is_prefix: bool) -> DFA {
     }
 }
 
+pub fn merge_positioned_hits_into_page<P, T, FPos, FMap>(
+    pin_count: usize,
+    pins: impl IntoIterator<Item = P>,
+    skip: usize,
+    take: usize,
+    organic_hits: Vec<T>,
+    pin_position: FPos,
+    mut pin_into_hit: FMap,
+) -> Vec<T>
+where
+    FPos: Fn(&P) -> Position,
+    FMap: FnMut(P) -> T,
+{
+    if pin_count == 0 {
+        return organic_hits;
+    }
+
+    let page_end = skip.saturating_add(take);
+    let capacity = take.min(organic_hits.len().saturating_add(pin_count));
+    let mut merged_hits = Vec::with_capacity(capacity);
+    let mut organic_hits = organic_hits.into_iter();
+    let mut pins = pins.into_iter().peekable();
+    let mut combined_index = 0usize;
+
+    while combined_index < page_end {
+        let next_hit = if let Some(pin) = pins.peek() {
+            if (pin_position(pin) as usize) <= combined_index {
+                Some(pin_into_hit(pins.next().expect("peeked pin must exist")))
+            } else if let Some(hit) = organic_hits.next() {
+                Some(hit)
+            } else {
+                Some(pin_into_hit(pins.next().expect("peeked pin must exist")))
+            }
+        } else {
+            organic_hits.next()
+        };
+
+        let Some(hit) = next_hit else { break };
+
+        if combined_index >= skip {
+            merged_hits.push(hit);
+        }
+
+        combined_index += 1;
+    }
+
+    merged_hits
+}
+
 #[cfg(test)]
 mod test {
     #[allow(unused_imports)]
@@ -444,7 +945,7 @@ mod test {
     #[test]
     fn test_kanji_language_detection() {
         use crate::index::tests::TempIndex;
-        let progress = Progress::default();
+        let progress = Progress::quiet();
 
         let index = TempIndex::new();
 
@@ -457,7 +958,7 @@ mod test {
             .unwrap();
 
         let txn = index.write_txn().unwrap();
-        let mut search = Search::new(&txn, &index, &progress);
+        let mut search = Search::new(&txn, &index, "test", OffsetDateTime::now_utc(), &progress);
 
         search.query("東京");
         let SearchResult { documents_ids, .. } = search.execute().unwrap();
@@ -469,7 +970,7 @@ mod test {
     #[test]
     fn test_hangul_language_detection() {
         use crate::index::tests::TempIndex;
-        let progress = Progress::default();
+        let progress = Progress::quiet();
 
         let index = TempIndex::new();
 
@@ -482,7 +983,15 @@ mod test {
             .unwrap();
 
         let txn = index.write_txn().unwrap();
-        let mut search = Search::new(&txn, &index, &progress);
+        let fields_ids_map = index.fields_ids_map(&txn).unwrap();
+        let mut search = Search::new(
+            &txn,
+            &index,
+            &fields_ids_map,
+            "test",
+            OffsetDateTime::now_utc(),
+            &progress,
+        );
 
         search.query("김밥");
         let SearchResult { documents_ids, .. } = search.execute().unwrap();

@@ -1,11 +1,7 @@
-use deserr::Deserr;
 use milli::OrderBy;
-use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
-#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, Deserr, ToSchema)]
-#[serde(rename_all = "camelCase")]
-#[deserr(rename_all = camelCase)]
+#[routes::request(setting, no_error)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 pub enum FacetValuesSort {
     /// Facet values are sorted in alphabetical order, ascending from A to Z.
     #[default]
@@ -13,6 +9,12 @@ pub enum FacetValuesSort {
     /// Facet values are sorted by decreasing count.
     /// The count is the number of records containing this facet value in the results of the query.
     Count,
+    /// Facets values are sorted by decreasing count.
+    ///
+    /// The engine will use sampling to determine the facet values to include in the count which is
+    /// fast but may skip important values. The count is the number of records containing this facet
+    /// value in the results of the query.
+    SampledCount,
 }
 
 impl From<FacetValuesSort> for OrderBy {
@@ -20,6 +22,7 @@ impl From<FacetValuesSort> for OrderBy {
         match val {
             FacetValuesSort::Alpha => OrderBy::Lexicographic,
             FacetValuesSort::Count => OrderBy::Count,
+            FacetValuesSort::SampledCount => OrderBy::SampledCount,
         }
     }
 }
@@ -29,6 +32,7 @@ impl From<OrderBy> for FacetValuesSort {
         match val {
             OrderBy::Lexicographic => FacetValuesSort::Alpha,
             OrderBy::Count => FacetValuesSort::Count,
+            OrderBy::SampledCount => FacetValuesSort::SampledCount,
         }
     }
 }

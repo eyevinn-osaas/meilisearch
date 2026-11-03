@@ -12,7 +12,7 @@ use byte_unit::{Byte, Unit};
 use clap::Parser;
 use meilisearch::option::{IndexerOpts, MaxMemory, MaxThreads, Opt};
 use meilisearch::setup_meilisearch;
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use tempfile::TempDir;
 use tokio::sync::OnceCell;
 use tokio::time::sleep;
@@ -32,7 +32,7 @@ pub struct Server<State = Owned> {
     _marker: PhantomData<State>,
 }
 
-pub static TEST_TEMP_DIR: Lazy<TempDir> = Lazy::new(|| TempDir::new().unwrap());
+pub static TEST_TEMP_DIR: LazyLock<TempDir> = LazyLock::new(|| TempDir::new().unwrap());
 
 impl Server<Owned> {
     pub(super) fn into_shared(self) -> Server<Shared> {
@@ -43,9 +43,9 @@ impl Server<Owned> {
         let dir = TempDir::new().unwrap();
 
         if cfg!(windows) {
-            std::env::set_var("TMP", TEST_TEMP_DIR.path());
+            unsafe { std::env::set_var("TMP", TEST_TEMP_DIR.path()) };
         } else {
-            std::env::set_var("TMPDIR", TEST_TEMP_DIR.path());
+            unsafe { std::env::set_var("TMPDIR", TEST_TEMP_DIR.path()) };
         }
 
         let options = default_settings(dir.path());
@@ -58,9 +58,9 @@ impl Server<Owned> {
 
     pub async fn new_auth_with_options(mut options: Opt, dir: TempDir) -> Self {
         if cfg!(windows) {
-            std::env::set_var("TMP", TEST_TEMP_DIR.path());
+            unsafe { std::env::set_var("TMP", TEST_TEMP_DIR.path()) };
         } else {
-            std::env::set_var("TMPDIR", TEST_TEMP_DIR.path());
+            unsafe { std::env::set_var("TMPDIR", TEST_TEMP_DIR.path()) };
         }
 
         options.master_key = Some("MASTER_KEY".to_string());
@@ -118,7 +118,7 @@ impl Server<Owned> {
 
     pub async fn delete_api_key(&self, key: impl AsRef<str>) -> (Value, StatusCode) {
         let url = format!("/keys/{}", key.as_ref());
-        self.service.delete(url).await
+        self.service.delete(url, Default::default()).await
     }
 
     /// Returns a view to an index. There is no guarantee that the index exists.
@@ -132,7 +132,7 @@ impl Server<Owned> {
 
     pub async fn delete_index(&self, uid: impl AsRef<str>) -> (Value, StatusCode) {
         let url = format!("/indexes/{}", urlencoding::encode(uid.as_ref()));
-        let (value, code) = self.service.delete(url).await;
+        let (value, code) = self.service.delete(url, Default::default()).await;
         (value, code)
     }
 
@@ -197,12 +197,48 @@ impl Server<Owned> {
 
     pub async fn delete_webhook(&self, uuid: impl AsRef<str>) -> (Value, StatusCode) {
         let url = format!("/webhooks/{}", uuid.as_ref());
-        self.service.delete(url).await
+        self.service.delete(url, Default::default()).await
     }
 
     pub async fn patch_webhook(&self, uuid: impl AsRef<str>, value: Value) -> (Value, StatusCode) {
         let url = format!("/webhooks/{}", uuid.as_ref());
         self.service.patch(url, value).await
+    }
+
+    pub async fn create_dynamic_search_rule(
+        &self,
+        uid: impl AsRef<str>,
+        value: Value,
+    ) -> (Value, StatusCode) {
+        let url = format!("/dynamic-search-rules/{}", uid.as_ref());
+        self.service.patch(url, value).await
+    }
+
+    pub async fn get_dynamic_search_rule(&self, uid: impl AsRef<str>) -> (Value, StatusCode) {
+        let url = format!("/dynamic-search-rules/{}", uid.as_ref());
+        self.service.get(url).await
+    }
+
+    pub async fn list_dynamic_search_rules(&self) -> (Value, StatusCode) {
+        self.list_dynamic_search_rules_with(json!({})).await
+    }
+
+    pub async fn list_dynamic_search_rules_with(&self, value: Value) -> (Value, StatusCode) {
+        self.service.post("/dynamic-search-rules", value).await
+    }
+
+    pub async fn patch_dynamic_search_rule(
+        &self,
+        uid: impl AsRef<str>,
+        value: Value,
+    ) -> (Value, StatusCode) {
+        let url = format!("/dynamic-search-rules/{}", uid.as_ref());
+        self.service.patch(url, value).await
+    }
+
+    pub async fn delete_dynamic_search_rule(&self, uid: impl AsRef<str>) -> (Value, StatusCode) {
+        let url = format!("/dynamic-search-rules/{}", uid.as_ref());
+        self.service.delete(url, Default::default()).await
     }
 
     pub async fn get_metrics(&self) -> (Value, StatusCode) {
@@ -215,9 +251,9 @@ impl Server<Shared> {
         let dir = TempDir::new().unwrap();
 
         if cfg!(windows) {
-            std::env::set_var("TMP", TEST_TEMP_DIR.path());
+            unsafe { std::env::set_var("TMP", TEST_TEMP_DIR.path()) };
         } else {
-            std::env::set_var("TMPDIR", TEST_TEMP_DIR.path());
+            unsafe { std::env::set_var("TMPDIR", TEST_TEMP_DIR.path()) };
         }
 
         let options = default_settings(dir.path());
@@ -230,7 +266,7 @@ impl Server<Shared> {
     }
 
     pub fn new_shared() -> &'static Server<Shared> {
-        static SERVER: Lazy<Server<Shared>> = Lazy::new(Server::init_new_shared_instance);
+        static SERVER: LazyLock<Server<Shared>> = LazyLock::new(Server::init_new_shared_instance);
         &SERVER
     }
 
@@ -258,7 +294,7 @@ impl Server<Shared> {
 
     pub async fn delete_index_fail(&self, uid: impl AsRef<str>) -> (Value, StatusCode) {
         let url = format!("/indexes/{}", urlencoding::encode(uid.as_ref()));
-        let (value, code) = self.service.delete(url).await;
+        let (value, code) = self.service.delete(url, Default::default()).await;
         if code.is_success() {
             panic!("`delete_index_fail` succeeded with uid: {}", uid.as_ref());
         }
@@ -342,7 +378,7 @@ impl<State> Server<State> {
             "PUT" => self.service.put(url, json!({})).await,
             "PATCH" => self.service.patch(url, json!({})).await,
             "GET" => self.service.get(url).await,
-            "DELETE" => self.service.delete(url).await,
+            "DELETE" => self.service.delete(url, Default::default()).await,
             _ => unreachable!(),
         }
     }
@@ -439,10 +475,16 @@ impl<State> Server<State> {
     }
 
     pub async fn delete_tasks(&self, value: &str) -> (Value, StatusCode) {
-        self.service.delete(format!("/tasks?{}", value)).await
+        self.service.delete(format!("/tasks?{}", value), Default::default()).await
     }
 
-    pub async fn wait_task(&self, update_id: u64) -> Value {
+    pub async fn compact_task_queue(&self) -> (Value, StatusCode) {
+        self.service.post("/tasks/compact", json!(null)).await
+    }
+
+    pub async fn wait_task(&self, update_id: impl super::IntoTaskUid) -> Value {
+        let update_id = update_id.uid();
+
         // try several times to get status, or panic to not wait forever
         let url = format!("/tasks/{update_id}");
         let max_attempts = 400; // 200 seconds in total, 0.5secs per attempt
@@ -486,6 +528,10 @@ impl<State> Server<State> {
     pub async fn get_webhooks(&self) -> (Value, StatusCode) {
         self.service.get("/webhooks").await
     }
+
+    pub async fn render_template(&self, query: Value) -> (Value, StatusCode) {
+        self.service.post("/render-template", query).await
+    }
 }
 
 pub fn default_settings(dir: impl AsRef<Path>) -> Opt {
@@ -504,12 +550,14 @@ pub fn default_settings(dir: impl AsRef<Path>) -> Opt {
             skip_index_budget: true,
             // Having 2 threads makes the tests way faster
             max_indexing_threads: MaxThreads::from_str("2").unwrap(),
-            experimental_no_edition_2024_for_settings: false,
-            experimental_no_edition_2024_for_dumps: false,
-            experimental_no_edition_2024_for_prefix_post_processing: false,
-            experimental_no_edition_2024_for_facet_post_processing: false,
+            experimental_no_edition_2024_for_settings: std::env::var_os(
+                "MEILI_EXPERIMENTAL_NO_EDITION_2024_FOR_SETTINGS",
+            )
+            .map(|x| FromStr::from_str(&x.into_string().unwrap()).unwrap())
+            .unwrap_or(false),
         },
         experimental_enable_metrics: false,
+        experimental_allowed_ip_networks: vec![cidr::AnyIpCidr::Any],
         ..Parser::parse_from(None as Option<&str>)
     }
 }

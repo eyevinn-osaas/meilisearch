@@ -4,16 +4,34 @@ use deserr::{DeserializeError, Deserr, ValuePointerRef};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::attribute_patterns::{match_distinct_field, match_field_legacy, PatternMatch};
+use crate::attribute_patterns::{
+    match_distinct_field, match_field_legacy, match_pattern, PatternMatch,
+};
 use crate::constants::{RESERVED_GEOJSON_FIELD_NAME, RESERVED_GEO_FIELD_NAME};
 use crate::AttributePatterns;
 
+/// A rule declaring which attributes can be used for filtering and faceting.
+///
+/// A rule takes one of two forms. The object form lists attribute patterns
+/// together with the filtering and faceting features they enable. The string
+/// form names a single attribute and is a shorthand for an object matching that
+/// attribute with the default features.
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Debug, ToSchema)]
 #[serde(untagged)]
 pub enum FilterableAttributesRule {
-    Field(String),
+    // `Pattern` is declared before `Field` so the generated OpenAPI `oneOf`
+    // lists the object variant first: the API reference renderer only expands
+    // the first variant, and the object is the one carrying structure.
+    //
+    // Deserialization does not depend on this order. The manual `Deserr` impl
+    // below dispatches on the value kind, and the two serde shapes (map and
+    // string) are disjoint, so `untagged` cannot mismatch them either.
     Pattern(FilterableAttributesPatterns),
+    Field(String),
 }
+
+// deserr hard to implement here
+impl routes::RequestBody for FilterableAttributesRule {}
 
 impl FilterableAttributesRule {
     /// Match a field against the filterable attributes rule.
@@ -23,6 +41,30 @@ impl FilterableAttributesRule {
             FilterableAttributesRule::Field(pattern) => match_field_legacy(pattern, field),
             // If the rule is a pattern, match the field against the pattern using the new behavior
             FilterableAttributesRule::Pattern(patterns) => patterns.match_str(field),
+        }
+    }
+
+    /// Takes two patterns and returns true if one pattern matches another.
+    pub fn intersect_patterns(&self, other: &str) -> bool {
+        match self {
+            // If the rule is a field, match the field against the provided pattern using the legacy behavior
+            // match using both the legacy and new syntaxes, so that we catch the old prefix based
+            // syntax and the new wildcard behavior, for example in the `facets` field of the search
+            FilterableAttributesRule::Field(field) => {
+                let legacy = matches!(
+                    match_field_legacy(other, field),
+                    PatternMatch::Parent | PatternMatch::Match
+                );
+
+                let new = matches!(
+                    match_pattern(other, field),
+                    PatternMatch::Parent | PatternMatch::Match
+                );
+
+                legacy || new
+            }
+            // If the rule is a pattern, match each one of them against the provided pattern using the new behavior
+            FilterableAttributesRule::Pattern(patterns) => patterns.intersect_patterns(other),
         }
     }
 
@@ -73,6 +115,10 @@ pub struct FilterableAttributesPatterns {
 impl FilterableAttributesPatterns {
     pub fn match_str(&self, field: &str) -> PatternMatch {
         self.attribute_patterns.match_str(field)
+    }
+
+    pub fn intersect_patterns(&self, other: &str) -> bool {
+        self.attribute_patterns.intersect_patterns(other)
     }
 
     pub fn features(&self) -> FilterableAttributesFeatures {

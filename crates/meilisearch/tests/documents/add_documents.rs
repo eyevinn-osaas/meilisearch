@@ -1,12 +1,11 @@
 use actix_web::test;
 use meili_snap::{json_string, snapshot};
-use meilisearch::Opt;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::common::encoder::Encoder;
-use crate::common::{default_settings, GetAllDocumentsOptions, Server, Value};
+use crate::common::{GetAllDocumentsOptions, Server, Value};
 use crate::json;
 
 /// This is the basic usage of our API and every other tests uses the content-type application/json
@@ -1642,6 +1641,33 @@ async fn error_document_field_limit_reached_over_multiple_documents() {
 }
 
 #[actix_rt::test]
+async fn nested_field_addition() {
+    let server = Server::new_shared();
+    let index = server.unique_index();
+
+    index.create(Some("id")).await;
+
+    let (response, code) = index.update_settings(json!({"searchableAttributes": ["title"]})).await;
+    snapshot!(code, @"202 Accepted");
+    server.wait_task(response.uid()).await.succeeded();
+
+    let (response, code) =
+        index.update_documents(json!([{"id": 0, "root": {"nested": "toto"}}]), None).await;
+    snapshot!(code, @"202 Accepted");
+    server.wait_task(response.uid()).await.succeeded();
+
+    let (response, code) =
+        index.update_documents(json!([{"id": 0, "root": {"other_nested": "toto"}}]), None).await;
+    snapshot!(code, @"202 Accepted");
+    server.wait_task(response.uid()).await.succeeded();
+
+    let (response, code) =
+        index.update_settings(json!({"searchableAttributes": ["title", "root"]})).await;
+    snapshot!(code, @"202 Accepted");
+    server.wait_task(response.uid()).await.succeeded();
+}
+
+#[actix_rt::test]
 async fn error_document_field_limit_reached_in_one_nested_document() {
     let server = Server::new_shared();
     let index = server.unique_index();
@@ -2716,7 +2742,7 @@ async fn add_invalid_geo_and_then_settings() {
         ]
       },
       "error": {
-        "message": "Index `[uuid]`: Could not parse latitude in the document with the id: `\"11\"`. Was expecting a finite number but instead got `null`.",
+        "message": "Index `[uuid]`: Could not parse latitude nor longitude in the document with the id: `\"11\"`. Was expecting finite numbers but instead got `null` and `null`.",
         "code": "invalid_document_geo_field",
         "type": "invalid_request",
         "link": "https://docs.meilisearch.com/errors#invalid_document_geo_field"
@@ -2946,7 +2972,7 @@ async fn batch_several_documents_addition() {
     let (response, _code) = index.filtered_tasks(&[], &["failed"], &[]).await;
 
     // Check if only the 6th task failed
-    println!("{}", &response);
+    println!("{}", response);
     assert_eq!(response["results"].as_array().unwrap().len(), 5);
 
     // Check if there are exactly 120 documents (150 - 30) in the index;
@@ -2955,50 +2981,4 @@ async fn batch_several_documents_addition() {
         .await;
     assert_eq!(code, 200, "failed with `{}`", response);
     assert_eq!(response["results"].as_array().unwrap().len(), 120);
-}
-
-#[actix_rt::test]
-async fn dry_register_file() {
-    let temp = tempfile::tempdir().unwrap();
-
-    let options =
-        Opt { experimental_replication_parameters: true, ..default_settings(temp.path()) };
-    let server = Server::new_with_options(options).await.unwrap();
-    let index = server.index("tamo");
-
-    let documents = r#"
-        {
-            "id": "12",
-            "doggo": "kefir"
-        }
-    "#;
-
-    let (response, code) = index
-        .raw_add_documents(
-            documents,
-            vec![("Content-Type", "application/json"), ("DryRun", "true")],
-            "",
-        )
-        .await;
-    snapshot!(response, @r###"
-    {
-      "taskUid": 0,
-      "indexUid": "tamo",
-      "status": "enqueued",
-      "type": "documentAdditionOrUpdate",
-      "enqueuedAt": "[date]"
-    }
-    "###);
-    snapshot!(code, @"202 Accepted");
-
-    let (response, code) = index.get_task(response.uid()).await;
-    snapshot!(response, @r###"
-    {
-      "message": "Task `0` not found.",
-      "code": "task_not_found",
-      "type": "invalid_request",
-      "link": "https://docs.meilisearch.com/errors#task_not_found"
-    }
-    "###);
-    snapshot!(code, @"404 Not Found");
 }

@@ -3,14 +3,18 @@ use std::cmp::Reverse;
 use big_s::S;
 use bumpalo::Bump;
 use heed::EnvOpenOptions;
+use http_client::policy::IpPolicy;
 use itertools::Itertools;
 use maplit::hashset;
 use milli::progress::Progress;
 use milli::update::new::indexer;
 use milli::update::{IndexerConfig, MissingDocumentPolicy, Settings};
 use milli::vector::RuntimeEmbedders;
-use milli::{AscDesc, Criterion, Index, Member, Search, SearchResult, TermsMatchingStrategy};
-use rand::Rng;
+use milli::{
+    AscDesc, CreateOrOpen, Criterion, Index, Member, MustStopProcessing, Search, SearchResult,
+    TermsMatchingStrategy,
+};
+use rand::RngExt as _;
 use Criterion::*;
 
 use crate::search::{self, EXTERNAL_DOCUMENTS_IDS};
@@ -26,9 +30,17 @@ macro_rules! test_criterion {
             let criteria = $criteria;
             let index = search::setup_search_index_with_criteria(&criteria);
             let rtxn = index.read_txn().unwrap();
+            let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
 
-            let progress = Progress::default();
-            let mut search = Search::new(&rtxn, &index, &progress);
+            let progress = Progress::quiet();
+            let mut search = Search::new(
+                &rtxn,
+                &index,
+                &fields_ids_map,
+                "test",
+                time::OffsetDateTime::now_utc(),
+                &progress,
+            );
             search.query(search::TEST_QUERY);
             search.limit(EXTERNAL_DOCUMENTS_IDS.len());
             search.terms_matching_strategy($optional_word);
@@ -232,18 +244,34 @@ fn criteria_mixup() {
 
     let config = IndexerConfig::default();
     for criteria in criteria_mix {
-        eprintln!("Testing with criteria order: {:?}", &criteria);
+        eprintln!("Testing with criteria order: {:?}", criteria);
         //update criteria
         let mut wtxn = index.write_txn().unwrap();
         let mut builder = Settings::new(&mut wtxn, &index, &config);
         builder.set_criteria(criteria.clone());
-        builder.execute(&|| false, &Progress::default(), Default::default()).unwrap();
+        builder
+            .execute(
+                &MustStopProcessing::default(),
+                &Progress::quiet(),
+                // NO DANGER: test
+                &IpPolicy::danger_always_allow(),
+                Default::default(),
+            )
+            .unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = index.read_txn().unwrap();
+        let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
 
-        let progress = Progress::default();
-        let mut search = Search::new(&rtxn, &index, &progress);
+        let progress = Progress::quiet();
+        let mut search = Search::new(
+            &rtxn,
+            &index,
+            &fields_ids_map,
+            "test",
+            time::OffsetDateTime::now_utc(),
+            &progress,
+        );
         search.query(search::TEST_QUERY);
         search.limit(EXTERNAL_DOCUMENTS_IDS.len());
         search.terms_matching_strategy(ALLOW_OPTIONAL_WORDS);
@@ -267,7 +295,7 @@ fn criteria_ascdesc() {
     let options = EnvOpenOptions::new();
     let mut options = options.read_txn_without_tls();
     options.map_size(12 * 1024 * 1024); // 10 MB
-    let index = Index::new(options, &path, true).unwrap();
+    let index = Index::new(options, &path, CreateOrOpen::create_without_shards()).unwrap();
 
     let mut wtxn = index.write_txn().unwrap();
     let config = IndexerConfig::default();
@@ -278,7 +306,15 @@ fn criteria_ascdesc() {
         S("name"),
         S("age"),
     });
-    builder.execute(&|| false, &Progress::default(), Default::default()).unwrap();
+    builder
+        .execute(
+            &MustStopProcessing::default(),
+            &Progress::quiet(),
+            // NO DANGER: test
+            &IpPolicy::danger_always_allow(),
+            Default::default(),
+        )
+        .unwrap();
 
     wtxn.commit().unwrap();
     let mut wtxn = index.write_txn().unwrap();
@@ -295,11 +331,11 @@ fn criteria_ascdesc() {
 
     let mut file = tempfile::tempfile().unwrap();
     (0..ASC_DESC_CANDIDATES_THRESHOLD + 1).for_each(|_| {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
 
-        let age = rng.gen::<u32>().to_string();
+        let age = rng.random::<u32>().to_string();
         let name = rng
-            .sample_iter(&rand::distributions::Alphanumeric)
+            .sample_iter(rand::distr::Alphanumeric)
             .map(char::from)
             .filter(|c| *c >= 'a' && *c <= 'z')
             .take(10)
@@ -329,8 +365,8 @@ fn criteria_ascdesc() {
             &rtxn,
             None,
             &mut new_fields_ids_map,
-            &|| false,
-            Progress::default(),
+            &MustStopProcessing::default(),
+            Progress::quiet(),
             None,
         )
         .unwrap();
@@ -345,8 +381,10 @@ fn criteria_ascdesc() {
         primary_key,
         &document_changes,
         embedders,
-        &|| false,
-        &Progress::default(),
+        &MustStopProcessing::default(),
+        &Progress::quiet(),
+        // NO DANGER: test
+        &IpPolicy::danger_always_allow(),
         &Default::default(),
     )
     .unwrap();
@@ -357,18 +395,34 @@ fn criteria_ascdesc() {
     let documents = index.all_documents(&rtxn).unwrap().map(|doc| doc.unwrap()).collect::<Vec<_>>();
 
     for criterion in [Asc(S("name")), Desc(S("name")), Asc(S("age")), Desc(S("age"))] {
-        eprintln!("Testing with criterion: {:?}", &criterion);
+        eprintln!("Testing with criterion: {:?}", criterion);
 
         let mut wtxn = index.write_txn().unwrap();
         let mut builder = Settings::new(&mut wtxn, &index, &config);
         builder.set_criteria(vec![criterion.clone()]);
-        builder.execute(&|| false, &Progress::default(), Default::default()).unwrap();
+        builder
+            .execute(
+                &MustStopProcessing::default(),
+                &Progress::quiet(),
+                // NO DANGER: test
+                &IpPolicy::danger_always_allow(),
+                Default::default(),
+            )
+            .unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = index.read_txn().unwrap();
+        let fields_ids_map = index.fields_ids_map(&rtxn).unwrap();
 
-        let progress = Progress::default();
-        let mut search = Search::new(&rtxn, &index, &progress);
+        let progress = Progress::quiet();
+        let mut search = Search::new(
+            &rtxn,
+            &index,
+            &fields_ids_map,
+            "test",
+            time::OffsetDateTime::now_utc(),
+            &progress,
+        );
         search.limit(ASC_DESC_CANDIDATES_THRESHOLD + 1);
 
         let SearchResult { documents_ids, .. } = search.execute().unwrap();

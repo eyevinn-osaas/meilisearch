@@ -31,16 +31,17 @@ impl DocumentDeletion {
         primary_key: PrimaryKey<'indexer>,
     ) -> DocumentDeletionChanges<'indexer> {
         let to_delete: bumpalo::collections::Vec<_> =
-            self.to_delete.into_iter().collect_in(indexer_alloc);
+            self.to_delete.iter().collect_in(indexer_alloc);
 
         let to_delete = to_delete.into_bump_slice();
 
-        DocumentDeletionChanges { to_delete, primary_key }
+        DocumentDeletionChanges { to_delete, primary_key, to_delete_roaring: self.to_delete }
     }
 }
 
 pub struct DocumentDeletionChanges<'indexer> {
     to_delete: &'indexer [DocumentId],
+    to_delete_roaring: RoaringBitmap,
     primary_key: PrimaryKey<'indexer>,
 }
 
@@ -84,6 +85,12 @@ impl<'pl> DocumentChanges<'pl> for DocumentDeletionChanges<'pl> {
     fn len(&self) -> usize {
         self.to_delete.len()
     }
+
+    fn shard_docids(&self, _shard: &str, docids: &mut RoaringBitmap) -> bool {
+        let len_before = docids.len();
+        *docids -= &self.to_delete_roaring;
+        len_before != docids.len()
+    }
 }
 
 #[cfg(test)]
@@ -103,7 +110,7 @@ mod test {
     use crate::update::new::steps::IndexingStep;
     use crate::update::new::thread_local::{MostlySend, ThreadLocal};
     use crate::update::new::DocumentChange;
-    use crate::DocumentId;
+    use crate::{DocumentId, MustStopProcessing};
 
     #[test]
     fn test_deletions() {
@@ -167,8 +174,8 @@ mod test {
             new_fields_ids_map: &fields_ids_map,
             doc_allocs: &doc_allocs,
             fields_ids_map_store: &fields_ids_map_store,
-            must_stop_processing: &(|| false),
-            progress: &Progress::default(),
+            must_stop_processing: &MustStopProcessing::default(),
+            progress: &Progress::quiet(),
             grenad_parameters: &Default::default(),
         };
 

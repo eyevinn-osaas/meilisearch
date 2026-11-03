@@ -1,5 +1,6 @@
 pub use document::DocumentIdentifiers;
 pub use document_change::{DocumentChange, Insertion, Update};
+pub use extract::tokenizer_builder;
 pub use indexer::ChannelCongestion;
 pub use merger::{
     merge_and_send_docids, merge_and_send_facet_docids, FacetDatabases, FacetFieldIdsDelta,
@@ -19,7 +20,7 @@ mod merger;
 mod parallel_iterator_ext;
 mod ref_cell_ext;
 pub mod reindex;
-pub(crate) mod steps;
+pub mod steps;
 pub(crate) mod thread_local;
 pub mod vector_document;
 mod word_fst_builder;
