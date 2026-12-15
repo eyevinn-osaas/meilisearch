@@ -255,6 +255,36 @@ pub static DOCUMENTS: LazyLock<Value> = LazyLock::new(|| {
     ])
 });
 
+pub static DOCUMENTS_WITH_PRICES: LazyLock<Value> = LazyLock::new(|| {
+    json!([
+        {
+            "id": "a",
+            "title": "Captain America",
+            "price": 10,
+        },
+        {
+            "id": "b",
+            "title": "Captain Marvel",
+            "price": 12,
+        },
+        {
+            "id": "c",
+            "title": "Captain Mongolia",
+            "price": 20,
+        },
+        {
+            "id": "d",
+            "title": "Captain Train",
+            "price": 100,
+        },
+        {
+            "id": "e",
+            "title": "Captain Search",
+            "price": 123,
+        }
+    ])
+});
+
 pub async fn shared_index_with_documents() -> &'static Index<'static, Shared> {
     static INDEX: OnceCell<Index<'static, Shared>> = OnceCell::const_new();
     INDEX.get_or_init(|| async {
@@ -665,8 +695,7 @@ pub async fn init_fragments_index() -> (Server<Owned>, String, crate::common::Va
     let server = Server::new().await;
     let index = server.unique_index();
 
-    let (_response, code) =
-        server.set_features(json!({"multimodal": true, "renderRoute": true})).await;
+    let (_response, code) = server.set_features(json!({"multimodal": true})).await;
     assert_eq!(code, StatusCode::OK);
 
     // Configure the index to use our mock embedder

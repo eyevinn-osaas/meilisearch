@@ -37,7 +37,7 @@ use crate::routes::render_analytics::RenderAggregator;
     tag = "Render templates",
     tags((
         name = "Render templates",
-        description = "The /render-template route allows rendering templates used by Meilisearch.",
+        description = "Render the templates used by Meilisearch.",
         external_docs(
             url = "https://www.meilisearch.com/docs/reference/api/render-template",
             description = "Render template API reference"
@@ -58,8 +58,6 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 ///
 /// Returns the template and the rendered result, allowing to preview how Meilisearch renders
 /// templates without indexing any document.
-///
-/// This route is only available when the `renderRoute` [experimental feature](https://www.meilisearch.com/docs/resources/help/experimental_features_overview) is enabled.
 #[routes::path(
     security(("Bearer" = ["settings.get,documents.get", "*.get", "*"])),
     request_body = RenderQuery,
@@ -110,7 +108,6 @@ pub async fn render_post(
     let mut aggregate = RenderAggregator::from_query(&query);
     let features = index_scheduler.features();
     let (index_scheduler, auth_filter) = index_scheduler.into_inner();
-    features.check_render_route("calling the /render-template route")?;
 
     let RenderQuery { template, input } = query;
 
@@ -1048,17 +1045,17 @@ pub enum RenderQueryTemplateKind {
     /// Fetches the template associated with the `chat.documentTemplate` setting of the specified index
     ///
     /// - Requires `indexUid` to be present and not `null`
-    /// - Requires the `chatCompletions` experimental feature
+    /// - Requires the `chatCompletions` experimental feature. See [how to enable experimental features](https://www.meilisearch.com/docs/capabilities/platform/management/experimental_features).
     ChatDocumentTemplate,
     /// Fetches the fragment associated with the `embedders.embedder.indexingFragments.fragment` setting of the specified index
     ///
     /// - Requires `indexUid`, `embedder`, `fragment` to be present and not `null`
-    /// - Requires the `multimodal` experimental feature
+    /// - Requires the `multimodal` experimental feature. See [how to enable experimental features](https://www.meilisearch.com/docs/capabilities/platform/management/experimental_features).
     IndexingFragment,
     /// Fetches the fragment associated with the `embedders.embedder.searchFragments.fragment` setting of the specified index
     ///
     /// - Requires `indexUid`, `embedder`, `fragment` to be present and not `null`
-    /// - Requires the `multimodal` experimental feature
+    /// - Requires the `multimodal` experimental feature. See [how to enable experimental features](https://www.meilisearch.com/docs/capabilities/platform/management/experimental_features).
     SearchFragment,
     /// Uses the document template provided inline.
     ///
@@ -1067,7 +1064,7 @@ pub enum RenderQueryTemplateKind {
     /// Uses the fragment provided inline.
     ///
     /// - Requires `inline` to be present and not `null`
-    /// - Requires the `multimodal` experimental feature
+    /// - Requires the `multimodal` experimental feature. See [how to enable experimental features](https://www.meilisearch.com/docs/capabilities/platform/management/experimental_features).
     InlineFragment,
 }
 

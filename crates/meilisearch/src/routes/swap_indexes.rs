@@ -64,8 +64,13 @@ impl Aggregate for IndexSwappedAnalytics {
 /// Swap the documents, primary key, settings, and task history of two or more indexes.
 ///
 /// Indexes are swapped in pairs; a single request can include multiple pairs.
+///
 /// The operation is atomic: either all swaps succeed or none do. In the task history, every mention of one index uid is replaced by the other and vice versa.
 /// Enqueued tasks are left unmodified.
+///
+/// Do not retry blindly: a second request swaps the indexes back. After an uncertain result, check
+/// the task with `GET /tasks` first. With `rename: true`, the task of a second request fails because
+/// the first index no longer exists.
 #[routes::path(
     security(("Bearer" = ["indexes.swap", "*"])),
     request_body(content = Vec<SwapIndexesPayload>),

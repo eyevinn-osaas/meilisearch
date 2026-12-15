@@ -17,8 +17,8 @@ use crate::search::facet::IndexFilter;
 use crate::update::new::indexer;
 use crate::update::settings::InnerIndexSettings;
 use crate::update::{
-    self, IndexDocumentsConfig, IndexDocumentsMethod, IndexerConfig, MissingDocumentPolicy,
-    Setting, Settings,
+    self, IndexDocumentsMethod, IndexerConfig, MissingDocumentPolicy, RuntimeTogglableFeatures,
+    Setting, Settings, StaticIndexerConfig,
 };
 use crate::vector::settings::{EmbedderSource, EmbeddingSettings};
 use crate::vector::RuntimeEmbedders;
@@ -29,8 +29,8 @@ use crate::{
 
 pub(crate) struct TempIndex {
     pub inner: Index,
-    pub indexer_config: IndexerConfig,
-    pub index_documents_config: IndexDocumentsConfig,
+    pub indexer_config: StaticIndexerConfig,
+    pub index_documents_method: IndexDocumentsMethod,
     pub progress: Progress,
     _tempdir: TempDir,
 }
@@ -52,11 +52,11 @@ impl TempIndex {
         let _tempdir = TempDir::new_in(".").unwrap();
         let inner =
             Index::new(options, _tempdir.path(), CreateOrOpen::create_without_shards()).unwrap();
-        let indexer_config = IndexerConfig::default();
-        let index_documents_config = IndexDocumentsConfig::default();
+        let indexer_config = StaticIndexerConfig::default();
+        let index_documents_method = IndexDocumentsMethod::default();
         let progress = Progress::quiet();
 
-        Self { inner, indexer_config, index_documents_config, progress, _tempdir }
+        Self { inner, indexer_config, index_documents_method, progress, _tempdir }
     }
     /// Creates a temporary index, with a default `4096 * 2000` size. This should be enough for
     /// most tests.
@@ -85,7 +85,7 @@ impl TempIndex {
         )?
         .runtime_embedders;
         let mut indexer = indexer::IndexOperations::new();
-        match self.index_documents_config.update_method {
+        match self.index_documents_method {
             IndexDocumentsMethod::ReplaceDocuments => {
                 indexer.replace_documents(&documents, MissingDocumentPolicy::default()).unwrap()
             }
@@ -126,6 +126,7 @@ impl TempIndex {
                 // NO DANGER: test
                 &IpPolicy::danger_always_allow(),
                 &Default::default(),
+                Default::default(),
             )
         })
         .unwrap()?;
@@ -155,7 +156,8 @@ impl TempIndex {
         wtxn: &mut RwTxn<'t>,
         update: impl Fn(&mut Settings<'_, '_, '_>),
     ) -> Result<(), crate::error::Error> {
-        let mut builder = update::Settings::new(wtxn, &self.inner, &self.indexer_config);
+        let config = IndexerConfig::new(&self.indexer_config, RuntimeTogglableFeatures::default());
+        let mut builder = update::Settings::new(wtxn, &self.inner, config);
         update(&mut builder);
         builder.execute(
             &MustStopProcessing::default(),
@@ -225,6 +227,7 @@ impl TempIndex {
                 // NO DANGER: test
                 &IpPolicy::danger_always_allow(),
                 &Default::default(),
+                Default::default(),
             )
         })
         .unwrap()?;
@@ -314,6 +317,7 @@ fn aborting_indexation() {
                 // NO DANGER: test
                 &IpPolicy::danger_always_allow(),
                 &Default::default(),
+                Default::default(),
             )
         })
         .unwrap()
@@ -765,7 +769,7 @@ fn replace_documents_external_ids_and_soft_deletion_check() {
 fn bug_3021_first() {
     // https://github.com/meilisearch/meilisearch/issues/3021
     let mut index = TempIndex::new();
-    index.index_documents_config.update_method = IndexDocumentsMethod::ReplaceDocuments;
+    index.index_documents_method = IndexDocumentsMethod::ReplaceDocuments;
 
     index
         .update_settings(|settings| {
@@ -869,7 +873,7 @@ fn bug_3021_first() {
 #[test]
 fn simple_delete() {
     let mut index = TempIndex::new();
-    index.index_documents_config.update_method = IndexDocumentsMethod::UpdateDocuments;
+    index.index_documents_method = IndexDocumentsMethod::UpdateDocuments;
     index
         .add_documents(documents!([
             { "id": 30 },
@@ -896,7 +900,7 @@ fn simple_delete() {
 fn bug_3021_second() {
     // https://github.com/meilisearch/meilisearch/issues/3021
     let mut index = TempIndex::new();
-    index.index_documents_config.update_method = IndexDocumentsMethod::UpdateDocuments;
+    index.index_documents_method = IndexDocumentsMethod::UpdateDocuments;
 
     index
         .update_settings(|settings| {
@@ -1008,7 +1012,7 @@ fn bug_3021_second() {
 fn bug_3021_third() {
     // https://github.com/meilisearch/meilisearch/issues/3021
     let mut index = TempIndex::new();
-    index.index_documents_config.update_method = IndexDocumentsMethod::UpdateDocuments;
+    index.index_documents_method = IndexDocumentsMethod::UpdateDocuments;
 
     index
         .update_settings(|settings| {
@@ -1069,7 +1073,7 @@ fn bug_3021_third() {
 fn bug_3021_fourth() {
     // https://github.com/meilisearch/meilisearch/issues/3021
     let mut index = TempIndex::new();
-    index.index_documents_config.update_method = IndexDocumentsMethod::UpdateDocuments;
+    index.index_documents_method = IndexDocumentsMethod::UpdateDocuments;
 
     index
         .update_settings(|settings| {
@@ -1426,12 +1430,12 @@ fn vectors_are_never_indexed_as_searchable_or_filterable() {
     assert!(results.candidates.is_empty());
 
     let mut search = index.search(&rtxn, &fields_ids_map);
-    let results = dbg!(search
+    let results = search
         .filter(Some(IndexFilter::from(
-            Filter::from_str("_vectors.doggo = 6789").unwrap().unwrap()
+            Filter::from_str("_vectors.doggo = 6789").unwrap().unwrap(),
         )))
-        .execute())
-    .unwrap();
+        .execute()
+        .unwrap();
     assert!(results.candidates.is_empty());
 
     index

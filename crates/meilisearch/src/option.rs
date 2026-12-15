@@ -14,7 +14,9 @@ use byte_unit::{Byte, ParseError, UnitType};
 use clap::Parser;
 use itertools::Itertools as _;
 use meilisearch_types::features::InstanceTogglableFeatures;
-use meilisearch_types::milli::update::{IndexerConfig, S3SnapshotOptions};
+use meilisearch_types::milli::update::{
+    EmbedderFailureModes, S3SnapshotOptions, StaticIndexerConfig,
+};
 use meilisearch_types::milli::ThreadPoolNoAbortBuilder;
 use rustls::server::{ServerSessionMemoryCache, WebPkiClientVerifier};
 use rustls::RootCertStore;
@@ -56,8 +58,8 @@ const MEILI_EXPERIMENTAL_ENABLE_TASKS_STREAMING_ROUTE: &str =
 const MEILI_UPGRADE_DB: &str = "MEILI_UPGRADE_DB";
 const MEILI_EXPERIMENTAL_ENABLE_LOGS_ROUTE: &str = "MEILI_EXPERIMENTAL_ENABLE_LOGS_ROUTE";
 const MEILI_EXPERIMENTAL_CONTAINS_FILTER: &str = "MEILI_EXPERIMENTAL_CONTAINS_FILTER";
-const MEILI_EXPERIMENTAL_NO_EDITION_2024_FOR_SETTINGS: &str =
-    "MEILI_EXPERIMENTAL_NO_EDITION_2024_FOR_SETTINGS";
+const MEILI_EXPERIMENTAL_CONFIG_EMBEDDER_FAILURE_MODES: &str =
+    "MEILI_EXPERIMENTAL_CONFIG_EMBEDDER_FAILURE_MODES";
 const MEILI_EXPERIMENTAL_ENABLE_METRICS: &str = "MEILI_EXPERIMENTAL_ENABLE_METRICS";
 const MEILI_EXPERIMENTAL_LEGACY_SEARCH_DEFAULT: &str = "MEILI_EXPERIMENTAL_LEGACY_SEARCH";
 const MEILI_EXPERIMENTAL_SEARCH_QUEUE_SIZE: &str = "MEILI_EXPERIMENTAL_SEARCH_QUEUE_SIZE";
@@ -831,13 +833,11 @@ pub struct IndexerOpts {
     #[serde(skip)]
     pub skip_index_budget: bool,
 
-    /// Experimental no edition 2024 for settings feature. For more information,
-    /// see: <https://github.com/orgs/meilisearch/discussions/847>
+    /// Experimental embedder failure modes feature.
     ///
-    /// Enables the experimental no edition 2024 for settings feature.
-    #[clap(long, env = MEILI_EXPERIMENTAL_NO_EDITION_2024_FOR_SETTINGS)]
+    #[clap(long, env = MEILI_EXPERIMENTAL_CONFIG_EMBEDDER_FAILURE_MODES)]
     #[serde(default)]
-    pub experimental_no_edition_2024_for_settings: bool,
+    pub experimental_config_embedder_failure_modes: Option<String>,
 }
 
 impl IndexerOpts {
@@ -847,7 +847,7 @@ impl IndexerOpts {
             max_indexing_memory,
             max_indexing_threads,
             skip_index_budget: _,
-            experimental_no_edition_2024_for_settings,
+            experimental_config_embedder_failure_modes,
         } = self;
         if let Some(max_indexing_memory) = max_indexing_memory.0 {
             export_to_env_if_not_present(
@@ -861,16 +861,18 @@ impl IndexerOpts {
                 max_indexing_threads.to_string(),
             );
         }
-        if experimental_no_edition_2024_for_settings {
+        if let Some(experimental_config_embedder_failure_modes) =
+            experimental_config_embedder_failure_modes
+        {
             export_to_env_if_not_present(
-                MEILI_EXPERIMENTAL_NO_EDITION_2024_FOR_SETTINGS,
-                experimental_no_edition_2024_for_settings.to_string(),
+                MEILI_EXPERIMENTAL_CONFIG_EMBEDDER_FAILURE_MODES,
+                &experimental_config_embedder_failure_modes,
             );
         }
     }
 }
 
-impl TryFrom<&IndexerOpts> for IndexerConfig {
+impl TryFrom<&IndexerOpts> for StaticIndexerConfig {
     type Error = anyhow::Error;
 
     fn try_from(other: &IndexerOpts) -> Result<Self, Self::Error> {
@@ -878,12 +880,16 @@ impl TryFrom<&IndexerOpts> for IndexerConfig {
             max_indexing_memory,
             max_indexing_threads,
             skip_index_budget,
-            experimental_no_edition_2024_for_settings,
+            experimental_config_embedder_failure_modes,
         } = other;
 
         let thread_pool = ThreadPoolNoAbortBuilder::new_for_indexing()
             .num_threads(other.max_indexing_threads.unwrap_or_else(|| num_cpus::get() / 2))
             .build()?;
+
+        let experimental_config_embedder_failure_modes = experimental_config_embedder_failure_modes
+            .as_ref()
+            .map_or_default(|failure_modes| EmbedderFailureModes::parse_from_str(failure_modes));
 
         Ok(Self {
             thread_pool,
@@ -892,12 +898,12 @@ impl TryFrom<&IndexerOpts> for IndexerConfig {
             max_threads: max_indexing_threads.0,
             max_positions_per_attributes: None,
             skip_index_budget: *skip_index_budget,
-            experimental_no_edition_2024_for_settings: *experimental_no_edition_2024_for_settings,
             chunk_compression_type: Default::default(),
             chunk_compression_level: Default::default(),
             documents_chunk_size: Default::default(),
             max_nb_chunks: Default::default(),
             s3_snapshot_options: None,
+            embedder_failure_modes: experimental_config_embedder_failure_modes,
         })
     }
 }

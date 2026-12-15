@@ -71,7 +71,6 @@ fn deny_immutable_fields_webhook(
     }
 }
 
-/// Webhook object with metadata and redacted authorization headers.
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[schema(rename_all = "camelCase")]
@@ -93,7 +92,6 @@ impl WebhookWithMetadataRedactedAuthorization {
     }
 }
 
-/// Response containing a list of all registered webhooks.
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct WebhookResults {
@@ -334,6 +332,9 @@ async fn get_webhook(
 /// Create webhook
 ///
 /// Register a new webhook to receive task completion notifications. You can optionally set custom headers (e.g. for authentication) and configure the callback URL.
+///
+/// Do not retry blindly: every request creates a webhook with a new `uuid`, so a second request
+/// registers the callback URL twice. After an uncertain result, list webhooks with `GET /webhooks`.
 #[routes::path(
     request_body = WebhookSettings,
     security(("Bearer" = ["webhooks.create", "webhooks.*", "*"])),
@@ -402,11 +403,13 @@ async fn post_webhook(
 /// Update webhook
 ///
 /// Update the URL or headers of an existing webhook identified by its UUID.
+///
+/// Retrying with the same body gives the same result.
 #[routes::path(
     request_body = WebhookSettings,
     security(("Bearer" = ["webhooks.update", "webhooks.*", "*"])),
     responses(
-        (status = 200, description = "Webhook updated successfully. Returns the webhook with metadata and redacted authorization headers.", body = WebhookWithMetadataRedactedAuthorization, content_type = "application/json", example = json!({
+        (status = 200, description = "Webhook updated successfully.\n\nReturns the webhook with metadata and redacted authorization headers.", body = WebhookWithMetadataRedactedAuthorization, content_type = "application/json", example = json!({
             "uuid": "550e8400-e29b-41d4-a716-446655440000",
             "url": "https://your.site/on-tasks-completed",
             "headers": {

@@ -47,7 +47,7 @@ macro_rules! make_setting_routes {
             tags(
                 (
                     name = "Settings",
-                    description = "Configure search and index behavior. Update all settings at once via PATCH /indexes/{indexUid}/settings, or use a sub-route to get, update, or reset a single setting.",
+                    description = "Configure the search and indexing behavior of an index.\n\nRetrying a settings update or reset with the same body enqueues another task that leaves the settings in the same state.",
                 ),
             ),
         )]
@@ -312,6 +312,18 @@ make_setting_routes!(
         camelcase_attr: "typoTolerance",
         body_example: json!({"enabled": true, "minWordSizeForTypos": {"oneTypo": 5, "twoTypos": 9}, "disableOnWords": ["Star"], "disableOnAttributes": ["title"]}),
         analytics: TypoToleranceAnalytics
+    },
+    {
+        route: "/word-position",
+        update_verb: patch,
+        value_type: meilisearch_types::settings::WordPositionSettings,
+        err_type: meilisearch_types::deserr::DeserrJsonError<
+            meilisearch_types::error::deserr_codes::InvalidSettingsWordPosition,
+        >,
+        attr: word_position,
+        camelcase_attr: "wordPosition",
+        body_example: json!({"enabled": true}),
+        analytics: WordPositionAnalytics
     },
     {
         route: "/searchable-attributes",
@@ -609,6 +621,7 @@ pub async fn update_all(
                 new_settings.proximity_precision.as_ref().set(),
             ),
             typo_tolerance: TypoToleranceAnalytics::new(new_settings.typo_tolerance.as_ref().set()),
+            word_position: WordPositionAnalytics::new(new_settings.word_position.as_ref().set()),
             faceting: FacetingAnalytics::new(new_settings.faceting.as_ref().set()),
             pagination: PaginationAnalytics::new(new_settings.pagination.as_ref().set()),
             stop_words: StopWordsAnalytics::new(new_settings.stop_words.as_ref().set()),
@@ -699,7 +712,7 @@ async fn register_new_settings(
     security(("Bearer" = ["settings.get", "settings.*", "*"])),
     params(("index_uid" = String, example = "movies", description = "Unique identifier of the index.", nullable = false)),
     responses(
-        (status = 200, description = "Returns all settings with their current or default values. Same structure as the PATCH request body.", body = Settings<Unchecked>, content_type = "application/json", example = json!({
+        (status = 200, description = "Returns all settings with their current or default values.", body = Settings<Unchecked>, content_type = "application/json", example = json!({
             "displayedAttributes": ["id", "title", "description", "url"],
             "searchableAttributes": ["title", "description"],
             "filterableAttributes": ["release_date", "genre"],
@@ -718,6 +731,7 @@ async fn register_new_settings(
                 "disableOnAttributes": ["title"],
                 "disableOnNumbers": false
             },
+            "wordPosition": { "enabled": true },
             "faceting": { "maxValuesPerFacet": 100, "sortFacetValuesBy": { "genre": "count" } },
             "pagination": { "maxTotalHits": 1000 },
             "proximityPrecision": "byWord",
@@ -748,7 +762,9 @@ async fn register_new_settings(
 )]
 /// List settings
 ///
-/// Retrieve all settings of an index in a single request. Returns every configurable option and its current or default value.
+/// Retrieve all settings of an index in a single request.
+///
+/// Returns every configurable option and its current or default value.
 pub async fn get_all(
     index_scheduler: GuardedData<ActionPolicy<{ actions::SETTINGS_GET }>, Data<IndexScheduler>>,
     index_uid: web::Path<String>,

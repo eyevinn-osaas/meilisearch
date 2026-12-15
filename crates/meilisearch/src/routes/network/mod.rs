@@ -46,6 +46,8 @@ pub struct NetworkApi;
 /// Get network topology
 ///
 /// Return the list of Meilisearch instances currently known to this node (self and remotes).
+///
+/// This route requires the `network` experimental feature. See [how to enable experimental features](https://www.meilisearch.com/docs/capabilities/platform/management/experimental_features).
 #[routes::path(
     security(("Bearer" = ["network.get", "*"])),
     responses(
@@ -73,8 +75,9 @@ async fn get_network(
 ) -> Result<HttpResponse, ResponseError> {
     index_scheduler.features().check_network("Using the /network route")?;
 
-    let network = index_scheduler.network();
+    let mut network = index_scheduler.network();
     debug!(returns = ?network, "Get network");
+    network.hide_secrets();
     Ok(HttpResponse::Ok().json(network))
 }
 
@@ -253,6 +256,12 @@ impl Aggregate for PatchNetworkAnalytics {
 /// Configure network topology
 ///
 /// Add or remove remote nodes from the network. Changes apply to the current instance’s view of the cluster.
+///
+/// This route requires the `network` experimental feature. See [how to enable experimental features](https://www.meilisearch.com/docs/capabilities/platform/management/experimental_features).
+///
+/// Without a leader, retrying with the same body gives the same result. With a leader, the request
+/// enqueues a network topology change, and a second request fails with `unprocessed_network_task`
+/// while that task is enqueued or processing.
 #[routes::path(
     request_body = Network,
     security(("Bearer" = ["network.update", "*"])),
@@ -291,6 +300,10 @@ async fn patch_network(
 /// Send messages to control the progress of a network topology change task.
 ///
 /// The route is mostly used internally when sending a PATCH to the network, but is accessible for manual control as well.
+///
+/// This route requires the `network` experimental feature. See [how to enable experimental features](https://www.meilisearch.com/docs/capabilities/platform/management/experimental_features).
+///
+/// Sending the same message again does not change the network task further.
 #[routes::path(
     request_body = route::NetworkChange,
     security(("Bearer" = ["network.update", "*"])),

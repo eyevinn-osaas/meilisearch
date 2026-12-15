@@ -18,8 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: check-version
     container:
-      # Use ubuntu-22.04 to compile with glibc 2.35
-      image: ubuntu:22.04
+      # Use ubuntu-24.04 to compile with glibc 2.39
+      image: ubuntu:24.04
     steps:
       - name: Install needed dependencies
         run: |
@@ -33,8 +33,16 @@ jobs:
           sudo rm -rf "/usr/local/share/boost" || true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
+        # Pin rustup-init and verify its checksum instead of piping a remote script into sh.
+        env:
+          RUSTUP_VERSION: 1.29.3
+          RUSTUP_SHA256: b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          curl --proto '=https' --tlsv1.2 -sSfo rustup-init "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init"
+          echo "${RUSTUP_SHA256}  rustup-init" | sha256sum -c -
+          chmod +x rustup-init
+          ./rustup-init -y --profile minimal --default-toolchain none
+          rm rustup-init
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - name: Install cargo-deb
         run: cargo install cargo-deb
@@ -56,7 +64,7 @@ jobs:
     needs: check-version
     steps:
       - name: Create PR to Homebrew
-        uses: mislav/bump-homebrew-formula-action@f865c8b0dbebd6e263cc06782a0e974c61cf12d2 # v3
+        uses: mislav/bump-homebrew-formula-action@f865c8b0dbebd6e263cc06782a0e974c61cf12d2 # v4
         with:
           formula-name: meilisearch
           formula-path: Formula/m/meilisearch.rb

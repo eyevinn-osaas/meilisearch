@@ -11,7 +11,8 @@ use meilisearch_types::heed::{Database, RoTxn, RwTxn};
 use meilisearch_types::index_uid::{AnyIndex, DsrIndex, UserIndex};
 use meilisearch_types::milli::heed::CompactionOption;
 use meilisearch_types::milli::progress::{Progress, VariableNameStep};
-use meilisearch_types::milli::{self, CboRoaringBitmapCodec, ChannelCongestion};
+use meilisearch_types::milli::update::ChannelCongestion;
+use meilisearch_types::milli::{self, CboRoaringBitmapCodec};
 use meilisearch_types::network::Network;
 use meilisearch_types::tasks::{Details, IndexSwap, Kind, KindWithContent, Status, Task};
 use meilisearch_types::versioning::{VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH};
@@ -288,11 +289,8 @@ impl IndexScheduler {
 
                 // Handle primary key update if provided
                 if let Some(ref primary_key) = primary_key {
-                    let mut builder = MilliSettings::new(
-                        &mut index_wtxn,
-                        &index,
-                        self.index_mapper.indexer_config(),
-                    );
+                    let mut builder =
+                        MilliSettings::new(&mut index_wtxn, &index, self.indexer_config());
                     builder.set_primary_key(primary_key.clone());
                     let must_stop_processing = self.scheduler.must_stop_processing.clone();
 

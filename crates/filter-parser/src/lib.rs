@@ -235,6 +235,8 @@ pub enum VectorFilter {
     DocumentTemplate,
     UserProvided,
     Regenerate,
+    RenderingError,
+    EmbeddingError,
     None,
 }
 
@@ -245,6 +247,8 @@ impl VectorFilter {
             Self::DocumentTemplate => VectorFilter::DocumentTemplate,
             Self::UserProvided => VectorFilter::UserProvided,
             Self::Regenerate => VectorFilter::Regenerate,
+            Self::RenderingError => VectorFilter::RenderingError,
+            Self::EmbeddingError => VectorFilter::EmbeddingError,
             Self::None => VectorFilter::None,
         }
     }
@@ -374,6 +378,25 @@ impl FilterCondition {
             | FilterCondition::In { .. } => None,
             FilterCondition::VectorExists { fid, .. } => Some(fid),
             FilterCondition::Foreign { fid: _, op } => op.use_vector_filter(),
+        }
+    }
+
+    pub fn use_fragment_filter(&self) -> Option<&Token> {
+        match self {
+            FilterCondition::Condition { .. } => None,
+            FilterCondition::Not(this) => this.use_fragment_filter(),
+            FilterCondition::Or(seq) | FilterCondition::And(seq) => {
+                seq.iter().find_map(|filter| filter.use_fragment_filter())
+            }
+            FilterCondition::GeoLowerThan { .. }
+            | FilterCondition::GeoBoundingBox { .. }
+            | FilterCondition::GeoPolygon { .. }
+            | FilterCondition::In { .. } => None,
+            FilterCondition::VectorExists { fid, filter, .. } => match &filter {
+                VectorFilter::Fragment(_) => Some(fid),
+                _ => None,
+            },
+            FilterCondition::Foreign { fid: _, op } => op.use_fragment_filter(),
         }
     }
 
@@ -971,6 +994,8 @@ impl std::fmt::Display for IndexFilterCondition {
                     VectorFilter::DocumentTemplate => write!(f, ".documentTemplate")?,
                     VectorFilter::UserProvided => write!(f, ".userProvided")?,
                     VectorFilter::Regenerate => write!(f, ".regenerate")?,
+                    VectorFilter::RenderingError => write!(f, ".renderingError")?,
+                    VectorFilter::EmbeddingError => write!(f, ".embeddingError")?,
                     VectorFilter::None => (),
                 }
                 write!(f, " EXISTS")
@@ -1047,6 +1072,8 @@ impl std::fmt::Display for FilterCondition {
                     VectorFilter::DocumentTemplate => write!(f, ".documentTemplate")?,
                     VectorFilter::UserProvided => write!(f, ".userProvided")?,
                     VectorFilter::Regenerate => write!(f, ".regenerate")?,
+                    VectorFilter::RenderingError => write!(f, ".renderingError")?,
+                    VectorFilter::EmbeddingError => write!(f, ".embeddingError")?,
                     VectorFilter::None => (),
                 }
                 write!(f, " EXISTS")

@@ -34,6 +34,7 @@ pub mod sharding;
 mod thread_pool_no_abort;
 pub mod update;
 pub mod vector;
+pub mod word_position_enabled;
 
 #[cfg(test)]
 #[macro_use]
@@ -100,9 +101,7 @@ pub use self::search::{
     PinDoc, Precedence, Search, SearchResult, SemanticSearch, TermsMatchingStrategy,
     DEFAULT_VALUES_PER_FACET,
 };
-pub use self::update::{
-    ChannelCongestion, FragmentDiff, InnerIndexSettings, InnerIndexSettingsDiff, SettingsDelta,
-};
+pub(crate) use self::update::{ChannelCongestion, EmbedderFailureModes};
 
 pub type Result<T, E = error::Error> = std::result::Result<T, E>;
 

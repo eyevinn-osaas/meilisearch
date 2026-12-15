@@ -269,6 +269,7 @@ where
             field_distribution,
             embedder_stats,
             request_threads(),
+            indexing_context.embedder_failure_modes,
         );
         let mut datastore = ThreadLocal::with_capacity(rayon::current_num_threads());
         {
@@ -581,6 +582,7 @@ where
             embedding_sender,
             field_distribution,
             request_threads(),
+            indexing_context.embedder_failure_modes,
         );
         let mut datastore = ThreadLocal::with_capacity(rayon::current_num_threads());
         {
@@ -709,7 +711,7 @@ fn primary_key_from_db<'indexer>(
     Ok(primary_key)
 }
 
-fn request_threads() -> &'static ThreadPoolNoAbort {
+pub fn request_threads() -> &'static ThreadPoolNoAbort {
     static REQUEST_THREADS: OnceLock<ThreadPoolNoAbort> = OnceLock::new();
 
     REQUEST_THREADS.get_or_init(|| {

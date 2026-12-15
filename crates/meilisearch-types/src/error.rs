@@ -420,6 +420,9 @@ InvalidDocumentRetrieve                     , InvalidRequest       , BAD_REQUEST
 InvalidDocumentGeoField                        , InvalidRequest       , BAD_REQUEST,
 "The provided `_geo` field of one or more documents is invalid. Meilisearch expects `_geo` to be an object with two fields, `lat` and `lng`, each containing geographic coordinates expressed as a string or floating-point number. Read more about `_geo` and how to troubleshoot it in [our dedicated guide](/capabilities/geo_search/getting_started)." ;
 
+UnsupportedSettingForLegacyIndexer             , InvalidRequest       , BAD_REQUEST,
+"The legacy indexer does not support the provided setting." ;
+
 InvalidDocumentGeojsonField                    , InvalidRequest       , BAD_REQUEST,
 "The `geojson` field in one or more documents is invalid or doesn't match the [GeoJSON specification](https://datatracker.ietf.org/doc/html/rfc7946)." ;
 
@@ -557,7 +560,7 @@ InvalidNetworkUrl                              , InvalidRequest       , BAD_REQU
 "One of the remotes in the [network object](/reference/api/network/get-network) contains a `url` that is not a string." ;
 
 InvalidSearchAttributesToSearchOn              , InvalidRequest       , BAD_REQUEST,
-"The value passed to [`attributesToSearchOn`](/reference/api/search/search-with-post#body-attributes-to-search-on) is invalid. `attributesToSearchOn` accepts an array of strings indicating document attributes. Attributes given to `attributesToSearchOn` must be present in the [`searchableAttributes` list](/capabilities/full_text_search/how_to/configure_displayed_attributes#the-searchableattributes-list)." ;
+"The value passed to [`attributesToSearchOn`](/reference/api/search/search-with-post#body-attributes-to-search-on) is invalid. `attributesToSearchOn` accepts an array of strings indicating document attributes. Attributes given to `attributesToSearchOn` must be present in the [`searchableAttributes` list](/capabilities/full_text_search/how_to/configure_searchable_attributes)." ;
 
 InvalidSearchAttributesToCrop                  , InvalidRequest       , BAD_REQUEST,
 "The [`attributesToCrop`](/reference/api/search/search-with-post#body-attributes-to-crop) parameter is invalid. It should be an array of strings, a string, or set to `null`." ;
@@ -719,7 +722,7 @@ InvalidSearchMediaAndVector                    , InvalidRequest       , BAD_REQU
 "The search query contains non-`null` values for both [`media`](/reference/api/search/search-with-post#body-media) and [`vector`](/reference/api/search/search-with-post#body-vector-one-of-0). These two parameters are mutually exclusive, since `media` generates vector embeddings via the embedder configured in `hybrid`." ;
 
 InvalidSettingsDisplayedAttributes             , InvalidRequest       , BAD_REQUEST,
-"The value of [displayed attributes](/capabilities/full_text_search/how_to/configure_displayed_attributes#displayed-fields) is invalid. It should be an empty array, an array of strings, or set to `null`." ;
+"The value of [displayed attributes](/capabilities/full_text_search/how_to/configure_displayed_attributes) is invalid. It should be an empty array, an array of strings, or set to `null`." ;
 
 InvalidSettingsDistinctAttribute               , InvalidRequest       , BAD_REQUEST,
 "The value of [distinct attributes](/capabilities/full_text_search/how_to/configure_distinct_attribute) is invalid. It should be a string or set to `null`." ;
@@ -789,6 +792,12 @@ r#"This error occurs if:
 - The [`disableOnWords`](/reference/api/settings/get-typotolerance) field is invalid. It should either be an array of strings or set to `null`
 - The [`minWordSizeForTypos`](/reference/api/settings/get-typotolerance) field is invalid. It should either be an integer or set to `null`
 - The value of either [`oneTypo`](/reference/api/settings/get-typotolerance) or [`twoTypos`](/reference/api/settings/get-typotolerance) is invalid. It should either be an integer or set to `null`
+"# ;
+
+InvalidSettingsWordPosition                    , InvalidRequest       , BAD_REQUEST,
+r#"This error occurs if:
+
+- The [`enabled`](/reference/api/settings/get-wordposition) field is invalid. It should either be a boolean or set to `null`
 "# ;
 
 InvalidSettingsLocalizedAttributes             , InvalidRequest       , BAD_REQUEST,
@@ -1184,6 +1193,9 @@ InvalidDynamicSearchRuleLimit                  , InvalidRequest       , BAD_REQU
 
 InvalidDynamicSearchRuleFilter                 , InvalidRequest       , BAD_REQUEST,
 "The [`filter`](/reference/api/search-rules/list-search-rules#body-filter-one-of-1) parameter is invalid." ;
+
+InvalidDynamicSearchRuleShowTarget             , InvalidRequest       , BAD_REQUEST,
+"The [`showTarget`](/reference/api/search-rules/list-search-rules#body-show-target) parameter is invalid. It should be a boolean." ;
 
 InvalidDynamicSearchRuleDescription            , InvalidRequest       , BAD_REQUEST,
 "The [`description`](/reference/api/search-rules/create-or-update-a-search-rule#body-description-one-of-0) parameter is invalid. It should be a string." ;

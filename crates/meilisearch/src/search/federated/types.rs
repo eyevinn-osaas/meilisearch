@@ -49,15 +49,19 @@ pub struct FederationOptions {
     ///
     /// Values less than 1.0 make hits from this query less likely to appear in final results; values greater than 1.0 make them more likely.
     ///
-    /// Must be a positive number. Default: `1.0`.
+    /// Must be a positive number.
     #[request(default, error = DeserrJsonError<InvalidMultiSearchWeight>, schema_type = f64)]
     pub weight: Weight,
 
     /// Remote server to send this query to
+    ///
+    /// Requires the `network` experimental feature. See [how to enable experimental features](https://www.meilisearch.com/docs/capabilities/platform/management/experimental_features).
     #[request(default, error = DeserrJsonError<InvalidMultiSearchRemote>)]
     pub remote: Option<String>,
 
     /// Position of this query in the list of queries
+    ///
+    /// Requires the `network` experimental feature. See [how to enable experimental features](https://www.meilisearch.com/docs/capabilities/platform/management/experimental_features).
     #[request(default, error = DeserrJsonError<InvalidMultiSearchQueryPosition>)]
     pub query_position: Option<usize>,
 }
@@ -97,10 +101,10 @@ impl std::ops::Deref for Weight {
 #[derive(Debug, Clone)]
 pub struct Federation {
     /// Maximum number of results to return across all queries
-    #[request(default = super::super::DEFAULT_SEARCH_LIMIT(), error = DeserrJsonError<InvalidSearchLimit>)]
+    #[request(default = super::super::DEFAULT_SEARCH_LIMIT(), schema_default = super::super::DEFAULT_SEARCH_LIMIT, error = DeserrJsonError<InvalidSearchLimit>)]
     pub limit: usize,
     /// Number of results to skip
-    #[request(default = super::super::DEFAULT_SEARCH_OFFSET(), error = DeserrJsonError<InvalidSearchOffset>)]
+    #[request(default = super::super::DEFAULT_SEARCH_OFFSET(), schema_default = super::super::DEFAULT_SEARCH_OFFSET, error = DeserrJsonError<InvalidSearchOffset>)]
     pub offset: usize,
     #[request(default, error = DeserrJsonError<InvalidSearchPage>, skip_serializing_if = "Option::is_none")]
     pub page: Option<usize>,
@@ -167,10 +171,7 @@ pub struct MergeFacets {
     pub max_values_per_facet: Option<usize>,
 }
 
-/// Request body for federated multi-search across multiple indexes. This
-/// allows you to execute multiple search queries in a single request and
-/// optionally combine their results into a unified response. Use this for
-/// cross-index search scenarios or to reduce network round-trips.
+/// Request body for federated multi-search across multiple indexes.
 #[routes::request(proxied)]
 #[derive(Debug)]
 pub struct FederatedSearch {
@@ -190,7 +191,6 @@ pub struct FederatedSearch {
     pub federation: Option<Federation>,
 }
 
-/// Response from a federated multi-search query
 #[derive(Serialize, Deserialize, Clone, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[schema(rename_all = "camelCase")]

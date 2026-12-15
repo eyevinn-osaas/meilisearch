@@ -14,6 +14,7 @@ use milli::proximity::ProximityPrecision;
 pub use milli::update::ChatSettings;
 use milli::update::Setting;
 use milli::vector::db::IndexEmbeddingConfig;
+use milli::word_position_enabled::WordPosition;
 use milli::{
     Criterion, CriterionError, FilterableAttributesRule, ForeignKey, Index,
     DEFAULT_VALUES_PER_FACET,
@@ -82,10 +83,14 @@ fn validate_min_word_size_for_typo_setting<E: DeserializeError>(
 #[routes::request(setting, no_error, validate = validate_min_word_size_for_typo_setting -> DeserrJsonError<InvalidSettingsTypoTolerance>)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MinWordSizeTyposSetting {
-    /// Minimum word length to accept one typo. Shorter words must match exactly. For example, if set to 5, "apple" can have one typo but "app" cannot.
+    /// Minimum word length to accept one typo. Shorter words must match exactly.
+    ///
+    /// For example, if set to 5, "apple" can have one typo but "app" cannot.
     #[request(schema_type = Option<u8>, schema_default = 5, example = json!(5), skip_serializing_if = "Setting::is_not_set")]
     pub one_typo: Setting<u8>,
-    /// Minimum word length to accept two typos. Must be greater than or equal to `oneTypo`. For example, if set to 9, "computing" can have two typos.
+    /// Minimum word length to accept two typos. Must be greater than or equal to `oneTypo`.
+    ///
+    /// For example, if set to 9, "computing" can have two typos.
     #[request(schema_type = Option<u8>, schema_default = 9, example = json!(9), skip_serializing_if = "Setting::is_not_set")]
     pub two_typos: Setting<u8>,
 }
@@ -102,7 +107,9 @@ pub struct TypoSettings {
         skip_serializing_if = "Setting::is_not_set",
     )]
     pub enabled: Setting<bool>,
-    /// Minimum word length before typos are allowed. Contains `oneTypo` (min length for 1 typo) and `twoTypos` (min length for 2 typos). Example: `{ "oneTypo": 5, "twoTypos": 9 }`.
+    /// Minimum word length before typos are allowed. Contains `oneTypo` (min length for 1 typo) and `twoTypos` (min length for 2 typos).
+    ///
+    /// Example: `{ "oneTypo": 5, "twoTypos": 9 }`.
     #[request(
         schema_type = Option<MinWordSizeTyposSetting>,
         error = DeserrJsonError<InvalidSettingsTypoTolerance>,
@@ -127,7 +134,9 @@ pub struct TypoSettings {
         skip_serializing_if = "Setting::is_not_set",
     )]
     pub disable_on_attributes: Setting<BTreeSet<String>>,
-    /// When true, typo tolerance is disabled on numeric tokens. For example, 123 will not match 132.
+    /// When true, typo tolerance is disabled on numeric tokens.
+    ///
+    /// For example, 123 will not match 132.
     #[request(
         schema_type = Option<bool>,
         schema_default = false,
@@ -135,6 +144,20 @@ pub struct TypoSettings {
         skip_serializing_if = "Setting::is_not_set",
     )]
     pub disable_on_numbers: Setting<bool>,
+}
+
+/// Word position: how position of words in fields are handled.
+#[routes::request(setting, no_error, where_predicate = __Deserr_E: deserr::MergeWithError<DeserrJsonError<InvalidSettingsWordPosition>>)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WordPositionSettings {
+    /// When true, the position of words in documents fields is taken into account.
+    #[request(
+        schema_type = Option<bool>,
+        schema_default = true,
+        example = json!(true),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
+    pub enabled: Setting<bool>,
 }
 
 /// Faceting: maximum number of facet values and how they are sorted.
@@ -206,13 +229,13 @@ impl<E: DeserializeError> Deserr<E> for SettingEmbeddingSettings {
 
 /// Index settings: every option you can configure for search and index behavior.
 ///
-/// Used as the request body for PATCH settings. Only the fields you send are updated; pass `null` to reset a setting to its default.
-///
 /// See also: [Configuring index settings on the Cloud](https://www.meilisearch.com/docs/learn/configuration/configuring_index_settings).
 #[routes::request(setting)]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Settings<T> {
-    /// Fields returned in search results. Affects only search endpoints, not get-document endpoints. See [displayed and searchable attributes](https://www.meilisearch.com/docs/learn/relevancy/displayed_searchable_attributes).
+    /// Fields returned in search results. Affects only search endpoints, not get-document endpoints.
+    ///
+    /// See [displayed and searchable attributes](https://www.meilisearch.com/docs/learn/relevancy/displayed_searchable_attributes).
     #[request(
         error = DeserrJsonError<InvalidSettingsDisplayedAttributes>,
         schema_type = Option<Vec<String>>,
@@ -222,7 +245,9 @@ pub struct Settings<T> {
     )]
     pub displayed_attributes: WildcardSetting,
 
-    /// Fields searched for query words, in order of importance. Defines [attribute ranking order](https://www.meilisearch.com/docs/learn/relevancy/attribute_ranking_order). See [displayed and searchable attributes](https://www.meilisearch.com/docs/learn/relevancy/displayed_searchable_attributes).
+    /// Fields searched for query words, in order of importance. Defines [attribute ranking order](https://www.meilisearch.com/docs/learn/relevancy/attribute_ranking_order).
+    ///
+    /// See [displayed and searchable attributes](https://www.meilisearch.com/docs/learn/relevancy/displayed_searchable_attributes).
     #[request(
         schema_type = Option<Vec<String>>,
         error = DeserrJsonError<InvalidSettingsSearchableAttributes>,
@@ -253,6 +278,8 @@ pub struct Settings<T> {
     pub sortable_attributes: Setting<BTreeSet<String>>,
 
     /// Foreign keys to use for cross-index filtering search.
+    ///
+    /// Requires the `foreignKeys` experimental feature. See [how to enable experimental features](https://www.meilisearch.com/docs/capabilities/platform/management/experimental_features).
     #[request(
         default,
         schema_type = Option<Vec<ForeignKey>>,
@@ -322,7 +349,9 @@ pub struct Settings<T> {
     )]
     pub synonyms: Setting<BTreeMap<String, Vec<String>>>,
 
-    /// Field whose value must be unique in the returned documents. One document per distinct value. See [distinct attribute](https://www.meilisearch.com/docs/learn/relevancy/distinct_attribute).
+    /// Field whose value must be unique in the returned documents. One document per distinct value.
+    ///
+    /// See [distinct attribute](https://www.meilisearch.com/docs/learn/relevancy/distinct_attribute).
     #[request(
         default,
         error = DeserrJsonError<InvalidSettingsDistinctAttribute>,
@@ -351,6 +380,16 @@ pub struct Settings<T> {
         skip_serializing_if = "Setting::is_not_set",
     )]
     pub typo_tolerance: Setting<TypoSettings>,
+
+    /// [Word position](https://www.meilisearch.com/docs/learn/relevancy/word_pisition_settings): enabled/disabled.
+    #[request(
+        error = DeserrJsonError<InvalidSettingsWordPosition>,
+        schema_type = Option<WordPositionSettings>,
+        schema_default = json!({ "enabled": true }),
+        example = json!({ "enabled": false }),
+        skip_serializing_if = "Setting::is_not_set",
+    )]
+    pub word_position: Setting<WordPositionSettings>,
 
     /// Related to [faceting](https://www.meilisearch.com/docs/learn/filtering_and_sorting/search_with_facet_filters): max facet values per facet and how facet values are sorted.
     #[request(
@@ -422,6 +461,8 @@ pub struct Settings<T> {
     pub prefix_search: Setting<PrefixSearchSettings>,
 
     /// [Chat (conversation)](https://www.meilisearch.com/docs/learn/chat/getting_started_with_chat) settings: index description, document template, and search parameters used when the LLM queries this index.
+    ///
+    /// Requires the `chatCompletions` experimental feature. See [how to enable experimental features](https://www.meilisearch.com/docs/capabilities/platform/management/experimental_features).
     #[request(
         error = DeserrJsonError<InvalidSettingsIndexChat>,
         schema_type = Option<ChatSettings>,
@@ -495,6 +536,7 @@ impl Settings<Checked> {
             distinct_attribute: Setting::Reset,
             proximity_precision: Setting::Reset,
             typo_tolerance: Setting::Reset,
+            word_position: Setting::Reset,
             faceting: Setting::Reset,
             pagination: Setting::Reset,
             embedders: Setting::Reset,
@@ -523,6 +565,7 @@ impl Settings<Checked> {
             distinct_attribute,
             proximity_precision,
             typo_tolerance,
+            word_position,
             faceting,
             pagination,
             embedders,
@@ -549,6 +592,7 @@ impl Settings<Checked> {
             distinct_attribute,
             proximity_precision,
             typo_tolerance,
+            word_position,
             faceting,
             pagination,
             embedders,
@@ -601,6 +645,7 @@ impl Settings<Unchecked> {
             distinct_attribute: self.distinct_attribute,
             proximity_precision: self.proximity_precision,
             typo_tolerance: self.typo_tolerance,
+            word_position: self.word_position,
             faceting: self.faceting,
             pagination: self.pagination,
             embedders: self.embedders,
@@ -686,6 +731,7 @@ impl Settings<Unchecked> {
                 .or(self.distinct_attribute.clone()),
             proximity_precision: other.proximity_precision.or(self.proximity_precision),
             typo_tolerance: other.typo_tolerance.clone().or(self.typo_tolerance.clone()),
+            word_position: other.word_position.clone().or(self.word_position.clone()),
             faceting: other.faceting.clone().or(self.faceting.clone()),
             pagination: other.pagination.clone().or(self.pagination.clone()),
             search_cutoff_ms: other.search_cutoff_ms.or(self.search_cutoff_ms),
@@ -741,6 +787,7 @@ pub fn apply_settings_to_builder(
         distinct_attribute,
         proximity_precision,
         typo_tolerance,
+        word_position,
         faceting,
         pagination,
         embedders,
@@ -907,6 +954,19 @@ pub fn apply_settings_to_builder(
         Setting::NotSet => (),
     }
 
+    match word_position {
+        Setting::Set(ref value) => match value.enabled {
+            Setting::Set(val) => builder.set_word_position(val),
+            Setting::Reset => builder.reset_word_position(),
+            Setting::NotSet => (),
+        },
+        Setting::Reset => {
+            // all word position settings need to be reset here.
+            builder.reset_word_position();
+        }
+        Setting::NotSet => (),
+    }
+
     match faceting {
         Setting::Set(FacetingSettings { max_values_per_facet, sort_facet_values_by }) => {
             match max_values_per_facet {
@@ -1038,6 +1098,9 @@ pub fn settings(
         disable_on_numbers: Setting::Set(disable_on_numbers),
     };
 
+    let WordPosition { enabled: word_position_enabled } = index.word_position(rtxn)?;
+    let word_position = WordPositionSettings { enabled: Setting::Set(word_position_enabled) };
+
     let faceting = FacetingSettings {
         max_values_per_facet: Setting::Set(
             index
@@ -1105,6 +1168,7 @@ pub fn settings(
         proximity_precision: Setting::Set(proximity_precision.unwrap_or_default()),
         synonyms: Setting::Set(synonyms),
         typo_tolerance: Setting::Set(typo_tolerance),
+        word_position: Setting::Set(word_position),
         faceting: Setting::Set(faceting),
         pagination: Setting::Set(pagination),
         embedders,
@@ -1360,6 +1424,7 @@ pub(crate) mod test {
             distinct_attribute: Setting::NotSet,
             proximity_precision: Setting::NotSet,
             typo_tolerance: Setting::NotSet,
+            word_position: Setting::NotSet,
             faceting: Setting::NotSet,
             pagination: Setting::NotSet,
             embedders: Setting::NotSet,
@@ -1393,6 +1458,7 @@ pub(crate) mod test {
             distinct_attribute: Setting::NotSet,
             proximity_precision: Setting::NotSet,
             typo_tolerance: Setting::NotSet,
+            word_position: Setting::NotSet,
             faceting: Setting::NotSet,
             pagination: Setting::NotSet,
             embedders: Setting::NotSet,

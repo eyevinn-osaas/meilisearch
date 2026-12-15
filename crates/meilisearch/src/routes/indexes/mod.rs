@@ -56,13 +56,12 @@ mod similar_analytics;
     tags(
         (
             name = "Indexes",
-            description = "An index is an entity that gathers a set of [documents](https://www.meilisearch.com/docs/learn/getting_started/documents) with its own [settings](https://www.meilisearch.com/docs/reference/api/settings). Learn more about indexes.",
+            description = "Manage indexes, each gathering a set of documents with its own settings.",
         ),
     ),
 )]
 pub struct IndexesApi;
 
-/// An index containing searchable documents
 #[derive(Debug, Serialize, Clone, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexView {
@@ -205,6 +204,9 @@ impl Aggregate for IndexCreatedAggregate {
 /// Create a new index with an optional [primary key](https://www.meilisearch.com/docs/learn/getting_started/primary_key).
 ///
 /// If no primary key is provided, Meilisearch will [infer one](https://www.meilisearch.com/docs/learn/getting_started/primary_key#meilisearch-guesses-your-primary-key) from the first batch of documents.
+///
+/// Retrying is safe: if the index already exists, the task of the second request fails with
+/// `index_already_exists`.
 #[routes::path(
     security(("Bearer" = ["indexes.create", "indexes.*", "*"])),
     request_body = IndexCreateRequest,
@@ -380,6 +382,11 @@ pub struct UpdateIndexRequest {
 /// Update the [primary key](https://www.meilisearch.com/docs/learn/getting_started/primary_key) or uid of an index.
 ///
 /// Returns an error if the index does not exist or if it already contains documents ([primary key](https://www.meilisearch.com/docs/learn/getting_started/primary_key) cannot be changed in that case).
+///
+/// Returns an error if the API Key doesn't have access to the new provided uid.
+///
+/// Retrying with the same primary key gives the same result. After a rename, the task of a second
+/// request fails because the index no longer exists under its previous uid.
 #[routes::path(
     security(("Bearer" = ["indexes.update", "indexes.*", "*"])),
     params(("index_uid" = String, example = "movies", description = "Unique identifier of the index.", nullable = false)),
@@ -429,7 +436,12 @@ pub async fn update_index(
 
     // Validate new uid if provided
     if let Some(ref new_uid) = body.uid {
-        let _ = IndexUid::try_from(new_uid.clone())?;
+        let new_uid = IndexUid::try_from(new_uid.clone())?;
+
+        let filters = index_scheduler.filters();
+        if !filters.is_index_authorized(new_uid.as_str()) {
+            return Err(AuthenticationError::InvalidToken.into());
+        }
     }
 
     analytics.publish(
@@ -565,7 +577,6 @@ impl Size {
     }
 }
 
-/// Stats of an `Index`, as known to the `stats` route.
 #[derive(Serialize, Debug, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[schema(rename_all = "camelCase")]

@@ -212,13 +212,10 @@ struct Infos {
     experimental_task_queue_compaction_route: bool,
     experimental_composite_embedders: bool,
     experimental_embedding_cache_entries: usize,
-    experimental_no_edition_2024_for_settings: bool,
     experimental_foreign_keys: bool,
-    experimental_queue_documents_fetch: bool,
     experimental_legacy_search: bool,
     experimental_personalization: bool,
     experimental_allowed_ip_networks: bool,
-    experimental_render_route: bool,
     experimental_tasks_streaming_route: bool,
     experimental_mcp_route: bool,
     gpu_enabled: bool,
@@ -248,6 +245,7 @@ struct Infos {
     ssl_require_auth: bool,
     ssl_resumption: bool,
     ssl_tickets: bool,
+    experimental_config_embedder_failure_modes: bool,
 }
 
 impl Infos {
@@ -313,7 +311,7 @@ impl Infos {
             max_indexing_memory,
             max_indexing_threads,
             skip_index_budget: _,
-            experimental_no_edition_2024_for_settings,
+            experimental_config_embedder_failure_modes,
         } = indexer_options;
 
         let RuntimeTogglableFeatures {
@@ -329,11 +327,10 @@ impl Infos {
             chat_completions,
             multimodal,
             foreign_keys,
-            disable_documents_fetch_queue,
             legacy_search,
-            render_route,
             tasks_streaming_route,
             mcp_route,
+            ignore_embedder_failure,
         } = features;
 
         // We're going to override every sensible information.
@@ -361,9 +358,7 @@ impl Infos {
             experimental_embedding_cache_entries,
             experimental_allowed_ip_networks: !experimental_allowed_ip_networks.is_empty(),
             experimental_foreign_keys: foreign_keys,
-            experimental_queue_documents_fetch: !disable_documents_fetch_queue,
             experimental_legacy_search: legacy_search.unwrap_or(experimental_legacy_search_default),
-            experimental_render_route: render_route,
             experimental_tasks_streaming_route: tasks_streaming_route,
             experimental_mcp_route: mcp_route,
             gpu_enabled: meilisearch_types::milli::vector::is_cuda_enabled(),
@@ -396,8 +391,9 @@ impl Infos {
             ssl_require_auth,
             ssl_resumption,
             ssl_tickets,
-            experimental_no_edition_2024_for_settings,
             experimental_personalization: experimental_personalization_api_key.is_some(),
+            experimental_config_embedder_failure_modes: ignore_embedder_failure
+                || experimental_config_embedder_failure_modes.is_some(),
         }
     }
 }

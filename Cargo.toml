@@ -12,8 +12,6 @@ members = [
     "crates/permissive-json-pointer",
     "crates/milli",
     "crates/filter-parser",
-    "crates/flatten-serde-json",
-    "crates/json-depth-checker",
     "crates/fuzzers",
     "crates/tracing-trace",
     "crates/xtask",
@@ -27,7 +25,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.56.1"
+version = "1.60.1"
 authors = [
     "Quentin de Quelen <quentin@dequelen.me>",
     "Clément Renault <clement@meilisearch.com>",

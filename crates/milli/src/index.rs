@@ -91,6 +91,7 @@ pub mod main_key {
     pub const PREFIX_SEARCH: &str = "prefix_search";
     pub const DOCUMENTS_STATS: &str = "documents_stats";
     pub const DISABLED_TYPOS_TERMS: &str = "disabled_typos_terms";
+    pub const WORD_POSITION: &str = "word_position";
     pub const CHAT: &str = "chat";
     pub const VECTOR_STORE_BACKEND: &str = "vector_store_backend";
 }
@@ -985,19 +986,6 @@ impl Index {
 
     /* geo rtree */
 
-    /// Writes the provided `rtree` which associates coordinates to documents ids.
-    pub(crate) fn put_geo_rtree(
-        &self,
-        wtxn: &mut RwTxn<'_>,
-        rtree: &RTree<GeoPoint>,
-    ) -> heed::Result<()> {
-        self.main.remap_types::<Str, SerdeBincode<RTree<GeoPoint>>>().put(
-            wtxn,
-            main_key::GEO_RTREE_KEY,
-            rtree,
-        )
-    }
-
     /// Delete the `rtree` which associates coordinates to documents ids.
     pub(crate) fn delete_geo_rtree(&self, wtxn: &mut RwTxn<'_>) -> heed::Result<bool> {
         self.main.remap_key_type::<Str>().delete(wtxn, main_key::GEO_RTREE_KEY)
@@ -1016,19 +1004,6 @@ impl Index {
     }
 
     /* geo faceted */
-
-    /// Writes the documents ids that are faceted with a _geo field.
-    pub(crate) fn put_geo_faceted_documents_ids(
-        &self,
-        wtxn: &mut RwTxn<'_>,
-        docids: &RoaringBitmap,
-    ) -> heed::Result<()> {
-        self.main.remap_types::<Str, RoaringBitmapCodec>().put(
-            wtxn,
-            main_key::GEO_FACETED_DOCUMENTS_IDS_KEY,
-            docids,
-        )
-    }
 
     /// Delete the documents ids that are faceted with a _geo field.
     pub(crate) fn delete_geo_faceted_documents_ids(

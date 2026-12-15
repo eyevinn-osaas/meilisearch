@@ -114,7 +114,7 @@ pub struct DocumentParam {
     tags(
         (
             name = "Documents",
-            description = "Documents are objects composed of fields that can store any type of data. Each field contains an attribute and its associated value. Documents are stored inside [indexes](https://www.meilisearch.com/docs/learn/getting_started/indexes).",
+            description = "Add, retrieve, update, and delete the documents stored in an index.",
         ),
     ),
 )]
@@ -126,8 +126,11 @@ pub struct DocumentsApi;
 #[schema(rename_all = "camelCase")]
 pub struct GetDocument {
     /// Comma-separated list of document attributes to include in the
-    /// response. Use `*` to retrieve all attributes. By default, all
-    /// attributes listed in the `displayedAttributes` setting are returned.
+    /// response. Use `*` to retrieve all attributes.
+    ///
+    /// By default, all attributes listed in the `displayedAttributes` setting
+    /// are returned.
+    ///
     /// Example: `title,description,price`.
     #[deserr(default, error = DeserrQueryParamError<InvalidDocumentFields>)]
     #[param(required = false, value_type = Option<Vec<String>>)]
@@ -135,12 +138,16 @@ pub struct GetDocument {
     fields: OptionStarOrList<String>,
     /// When `true`, includes the vector embeddings in the response for this
     /// document. This is useful when you need to inspect or export vector
-    /// data. Note that this can significantly increase response size if the
-    /// document has multiple embedders configured. Defaults to `false`.
+    /// data.
+    ///
+    /// Note that this can significantly increase response size if the document
+    /// has multiple embedders configured.
     #[deserr(default, error = DeserrQueryParamError<InvalidDocumentRetrieveVectors>)]
-    #[param(required = false, value_type = Option<bool>)]
-    #[schema(value_type = Option<bool>)]
+    #[param(required = false, value_type = Option<bool>, default = false)]
+    #[schema(value_type = Option<bool>, default = false)]
     retrieve_vectors: Param<bool>,
+    /// Requires the `network` experimental feature. See [how to enable experimental features](https://www.meilisearch.com/docs/capabilities/platform/management/experimental_features).
+    ///
     /// When `true`, runs the query on the whole network (all shards covered exactly once).
     ///
     /// When `false`, the query runs locally.
@@ -149,12 +156,6 @@ pub struct GetDocument {
     ///
     /// - If the instance has sharding enabled (has a leader), defaults to `true`.
     /// - Otherwise defaults to `false`.
-    ///
-    /// It also requires the `network` [experimental feature](http://localhost:3000/reference/api/experimental-features/configure-experimental-features).
-    ///
-    /// Values: `true` = use the whole network; `false` = local, default = see above.
-    ///
-    /// When using the network, the index must exist with compatible settings on all remotes.
     #[param(required = false)]
     #[deserr(default, error = DeserrQueryParamError<InvalidDocumentUseNetwork>)]
     use_network: Option<bool>,
@@ -473,27 +474,30 @@ pub async fn delete_document(
 #[into_params(rename_all = "camelCase", parameter_in = Query)]
 pub struct BrowseQueryGet {
     /// Number of documents to skip in the response. Use this parameter
-    /// together with `limit` to paginate through large document sets. For
-    /// example, to get documents 21-40, set `offset=20` and `limit=20`.
-    /// Defaults to `0`.
-    #[param(required = false, default, value_type = Option<usize>)]
+    /// together with `limit` to paginate through large document sets.
+    ///
+    /// For example, to get documents 21-40, set `offset=20` and `limit=20`.
+    #[param(required = false, default = 0, value_type = Option<usize>)]
     #[deserr(default, error = DeserrQueryParamError<InvalidDocumentOffset>)]
     offset: Param<usize>,
     /// Maximum number of documents to return in a single response. Use
-    /// together with `offset` for pagination. Defaults to `20`.
-    #[param(required = false, default, value_type = Option<usize>)]
+    /// together with `offset` for pagination.
+    #[param(required = false, default = PAGINATION_DEFAULT_LIMIT_FN, value_type = Option<usize>)]
     #[deserr(default = Param(PAGINATION_DEFAULT_LIMIT), error = DeserrQueryParamError<InvalidDocumentLimit>)]
     limit: Param<usize>,
     /// Comma-separated list of document attributes to include in the
-    /// response. Use `*` to retrieve all attributes. By default, all
-    /// attributes are returned. Example: `title,description,price`.
+    /// response. Use `*` to retrieve all attributes.
+    ///
+    /// By default, all attributes are returned.
+    ///
+    /// Example: `title,description,price`.
     #[param(required = false, default, value_type = Option<Vec<String>>)]
     #[deserr(default, error = DeserrQueryParamError<InvalidDocumentFields>)]
     fields: OptionStarOrList<String>,
     /// When `true`, includes vector embeddings in the response for documents
     /// that have them. This is useful when you need to inspect or export
-    /// vector data. Defaults to `false`.
-    #[param(required = false, default, value_type = Option<bool>)]
+    /// vector data.
+    #[param(required = false, default = false, value_type = Option<bool>)]
     #[deserr(default, error = DeserrQueryParamError<InvalidDocumentRetrieveVectors>)]
     retrieve_vectors: Param<bool>,
     /// Comma-separated list of document IDs to retrieve. Only documents with
@@ -504,16 +508,21 @@ pub struct BrowseQueryGet {
     ids: Option<CS<String>>,
     /// Filter expression to select which documents to return. Attributes must be added to the
     /// `filterableAttributes` index setting before they can be used in filters. Only accepts
-    /// string expressions (not array syntax). Example: `genres = action AND rating > 4`.
+    /// string expressions (not array syntax).
+    ///
+    /// Example: `genres = action AND rating > 4`.
     #[param(required = false, default, value_type = Option<String>, example = "popularity > 1000")]
     #[deserr(default, error = DeserrQueryParamError<InvalidDocumentFilter>)]
     filter: Option<String>,
     /// Attribute(s) to sort the documents by. Format: `attribute:asc` or
     /// `attribute:desc`. Multiple sort criteria can be comma-separated.
+    ///
     /// Example: `price:asc,rating:desc`.
     #[param(required = false)]
     #[deserr(default, error = DeserrQueryParamError<InvalidDocumentSort>)]
     sort: Option<String>,
+    /// Requires the `network` experimental feature. See [how to enable experimental features](https://www.meilisearch.com/docs/capabilities/platform/management/experimental_features).
+    ///
     /// When `true`, runs the query on the whole network (all shards covered exactly once).
     ///
     /// When `false`, the query runs locally.
@@ -522,12 +531,6 @@ pub struct BrowseQueryGet {
     ///
     /// - If the instance has sharding enabled (has a leader), defaults to `true`.
     /// - Otherwise defaults to `false`.
-    ///
-    /// It also requires the `network` [experimental feature](http://localhost:3000/reference/api/experimental-features/configure-experimental-features).
-    ///
-    /// Values: `true` = use the whole network; `false` = local, default = see above.
-    ///
-    /// When using the network, the index must exist with compatible settings on all remotes.
     #[param(required = false)]
     #[deserr(default, error = DeserrQueryParamError<InvalidDocumentUseNetwork>)]
     pub use_network: Option<bool>,
@@ -541,26 +544,29 @@ pub struct BrowseQueryGet {
 #[derive(Debug, Clone)]
 pub struct BrowseQuery {
     /// Number of documents to skip in the response. Use together with `limit`
-    /// for pagination through large document sets. For example, to get
-    /// documents 151-170, set `offset=150` and `limit=20`. Defaults to `0`.
-    #[request(default, schema_default = 0, error = DeserrJsonError<InvalidDocumentOffset>, example = 150)]
+    /// for pagination through large document sets.
+    ///
+    /// For example, to get documents 151-170, set `offset=150` and `limit=20`.
+    #[request(default, error = DeserrJsonError<InvalidDocumentOffset>, example = 150)]
     pub offset: usize,
     /// Maximum number of documents to return in a single response. Use
     /// together with `offset` for pagination. Higher values return more
-    /// results but may increase response time and memory usage. Defaults to
-    /// `20`.
+    /// results but may increase response time and memory usage.
     #[request(default = PAGINATION_DEFAULT_LIMIT, schema_default = PAGINATION_DEFAULT_LIMIT_FN, error = DeserrJsonError<InvalidDocumentLimit>, example = 1)]
     pub limit: usize,
     /// Array of document attributes to include in the response. If not
     /// specified, all attributes listed in the `displayedAttributes` setting
     /// are returned. Use this to reduce response size by only requesting the
-    /// fields you need. Example: `["title", "description", "price"]`.
+    /// fields you need.
+    ///
+    /// Example: `["title", "description", "price"]`.
     #[request(default, error = DeserrJsonError<InvalidDocumentFields>, example = json!(["title, description"]))]
     pub fields: Option<Vec<String>>,
     /// When `true`, includes the vector embeddings in the response for
     /// documents that have them. This is useful when you need to inspect or
-    /// export vector data. Note that this can significantly increase response
-    /// size. Defaults to `false`.
+    /// export vector data.
+    ///
+    /// Note that this can significantly increase response size.
     #[request(default, error = DeserrJsonError<InvalidDocumentRetrieveVectors>, example = true)]
     pub retrieve_vectors: bool,
     /// Array of specific document IDs to retrieve. Only documents with
@@ -572,16 +578,23 @@ pub struct BrowseQuery {
     /// Filter expression to select which documents to return. Attributes must be added to the
     /// `filterableAttributes` index setting before they can be used in filters. Accepts a string
     /// or an array of arrays of strings for AND/OR combinations.
+    ///
     /// Example string: `"genres = action AND rating > 4"`.
+    ///
     /// Example array: `[["genres = action", "genres = comedy"], "rating > 4"]` (inner array = OR, outer = AND).
+    ///
+    /// Some filters require an experimental feature: `CONTAINS` requires `containsFilter`, filters on a foreign index require `foreignKeys`, `_shard` requires `network`, and `_vectors` requires `multimodal`. See [how to enable experimental features](https://www.meilisearch.com/docs/capabilities/platform/management/experimental_features).
     #[request(default, error = DeserrJsonError<InvalidDocumentFilter>, example = "popularity > 1000")]
     pub filter: Option<Value>,
     /// Array of attributes to sort the documents by. Each entry should be in
     /// the format `attribute:direction` where direction is either `asc`
-    /// (ascending) or `desc` (descending). Example: `["price:asc",
-    /// "rating:desc"]` sorts by price ascending, then by rating descending.
+    /// (ascending) or `desc` (descending).
+    ///
+    /// Example: `["price:asc", "rating:desc"]` sorts by price ascending, then by rating descending.
     #[request(default, error = DeserrJsonError<InvalidDocumentSort>, example = json!(["title:asc", "rating:desc"]))]
     pub sort: Option<Vec<String>>,
+    /// Requires the `network` experimental feature. See [how to enable experimental features](https://www.meilisearch.com/docs/capabilities/platform/management/experimental_features).
+    ///
     /// When `true`, runs the query on the whole network (all shards covered exactly once).
     ///
     /// When `false`, the query runs locally.
@@ -590,12 +603,6 @@ pub struct BrowseQuery {
     ///
     /// - If the instance has sharding enabled (has a leader), defaults to `true`.
     /// - Otherwise defaults to `false`.
-    ///
-    /// It also requires the `network` [experimental feature](http://localhost:3000/reference/api/experimental-features/configure-experimental-features).
-    ///
-    /// Values: `true` = use the whole network; `false` = local, default = see above.
-    ///
-    /// When using the network, the index must exist with compatible settings on all remotes.
     #[request(default, error = DeserrJsonError<InvalidDocumentUseNetwork>)]
     pub use_network: Option<bool>,
 }
@@ -734,8 +741,6 @@ impl TryFrom<Document> for MergedDocument {
 /// Retrieve a set of documents with optional filtering, sorting, and pagination. Use the request
 /// body to specify filters, sort order, and which fields to return.
 ///
-/// **Note:** Sending an empty payload (`{}`) returns all documents in the index.
-///
 /// **Note:** Documents are not returned following the order of their primary keys.
 #[routes::path(
     security(("Bearer" = ["documents.get", "documents.*", "*"])),
@@ -801,9 +806,7 @@ pub async fn documents_by_query_post(
     // Progress is not used, we use the quiet progress to avoid logging any steps.
     let progress = Progress::quiet();
 
-    let use_queue = index_scheduler.features().queue_documents_fetch();
-    let permit =
-        if use_queue { Some(search_queue.try_get_search_permit(&progress).await?) } else { None };
+    let permit = search_queue.try_get_search_permit(&progress).await?;
 
     let body = body.into_inner();
     debug!(parameters = ?body, "Get documents POST");
@@ -836,9 +839,7 @@ pub async fn documents_by_query_post(
     let ret =
         documents_by_query(index_scheduler, index_uid, body, is_proxy, &progress, auth_filter)
             .await;
-    if let Some(permit) = permit {
-        permit.drop().await;
-    }
+    permit.drop().await;
     ret
 }
 
@@ -911,9 +912,7 @@ pub async fn get_documents(
     // Progress is not used, we use the quiet progress to avoid logging any steps.
     let progress = Progress::quiet();
 
-    let use_queue = index_scheduler.features().queue_documents_fetch();
-    let permit =
-        if use_queue { Some(search_queue.try_get_search_permit(&progress).await?) } else { None };
+    let permit = search_queue.try_get_search_permit(&progress).await?;
 
     let BrowseQueryGet { limit, offset, fields, retrieve_vectors, filter, ids, sort, use_network } =
         params.into_inner();
@@ -959,9 +958,7 @@ pub async fn get_documents(
     let ret =
         documents_by_query(index_scheduler, index_uid, query, false, &progress, auth_filter).await;
 
-    if let Some(permit) = permit {
-        permit.drop().await;
-    }
+    permit.drop().await;
 
     ret
 }
@@ -1214,7 +1211,7 @@ pub struct UpdateDocumentsQuery {
     pub primary_key: Option<String>,
     /// Customize the CSV column delimiter when importing CSV documents. Must be a single ASCII
     /// character. Only valid when the content type is `text/csv`; using this parameter with
-    /// `application/json` or `application/x-ndjson` will return an error. Default: `,`.
+    /// `application/json` or `application/x-ndjson` will return an error.
     #[param(required = false, value_type = char, default = ",", example = ";")]
     #[deserr(default, try_from(char) = from_char_csv_delimiter -> DeserrQueryParamError<InvalidDocumentCsvDelimiter>, error = DeserrQueryParamError<InvalidDocumentCsvDelimiter>)]
     pub csv_delimiter: Option<u8>,
@@ -1327,6 +1324,10 @@ impl<Method: AggregateMethod> Aggregate for DocumentsAggregator<Method> {
 /// **Note:** Use the reserved `_geo` object to add geo coordinates: `{"lat": 48.8566, "lng": 2.3522}`.
 ///
 /// For a partial update see [add or update documents route](/docs/reference/api/documents/add-or-update-documents).
+///
+/// Retrying with the same payload enqueues another task that leaves the documents in the same
+/// state. To check whether a first request was enqueued, set `customMetadata` and look for it in
+/// the tasks returned by `GET /tasks`.
 
 #[routes::path(
     security(("Bearer" = ["documents.add", "documents.*", "*"])),
@@ -1439,6 +1440,10 @@ pub async fn replace_documents(
 /// **Note:** Use the reserved `_geo` object to add geo coordinates: `{"lat": 48.8566, "lng": 2.3522}`.
 ///
 /// To completely overwrite a document, see [add or replace documents route](/docs/reference/api/documents/add-or-replace-documents).
+///
+/// Retrying with the same payload enqueues another task that leaves the documents in the same
+/// state. To check whether a first request was enqueued, set `customMetadata` and look for it in
+/// the tasks returned by `GET /tasks`.
 
 #[routes::path(
     security(("Bearer" = ["documents.add", "documents.*", "*"])),
@@ -1731,6 +1736,8 @@ async fn copy_body_to_file(
 /// Delete documents by batch
 ///
 /// Delete multiple documents in one request by providing an array of [primary key](https://www.meilisearch.com/docs/learn/getting_started/primary_key) values.
+///
+/// Retrying with the same body enqueues another task that gives the same result.
 #[routes::path(
     security(("Bearer" = ["documents.delete", "documents.*", "*"])),
     params(
@@ -1839,6 +1846,8 @@ pub struct DocumentDeletionByFilter {
 /// Delete documents by filter
 ///
 /// Delete all documents in the index that match the given filter expression.
+///
+/// Retrying with the same body enqueues another task that gives the same result.
 #[routes::path(
     security(("Bearer" = ["documents.delete", "documents.*", "*"])),
     params(
@@ -1950,8 +1959,10 @@ pub struct DocumentEditionByFunction {
     /// index will be processed. Attributes must be in `filterableAttributes` to be used.
     #[request(default, error = DeserrJsonError<InvalidDocumentFilter>)]
     pub filter: Option<Value>,
-    /// Arbitrary data to pass into the function scope. By default the function only has access
-    /// to the current document being edited via the `doc` variable.
+    /// Arbitrary data to pass into the function scope.
+    ///
+    /// By default the function only has access to the current document being
+    /// edited via the `doc` variable.
     #[request(default, error = DeserrJsonError<InvalidDocumentEditionContext>)]
     pub context: Option<Value>,
     /// A [RHAI](https://rhai.rs) function string to apply to each document. The function has
@@ -1994,7 +2005,10 @@ impl Aggregate for EditDocumentsByFunctionAggregator {
 ///
 /// Use a [RHAI function](https://rhai.rs/book/engine/hello-world.html) to edit one or more documents directly in Meilisearch. The function receives each document and returns the modified document.
 ///
-/// This feature is experimental and must be enabled through the experimental route.
+/// This route requires the `editDocumentsByFunction` experimental feature. See [how to enable experimental features](https://www.meilisearch.com/docs/capabilities/platform/management/experimental_features).
+///
+/// Do not retry blindly: a second request applies the function again to the documents it edited.
+/// After an uncertain result, check the task with `GET /tasks` first.
 #[routes::path(
     security(("Bearer" = ["documents.*", "*"])),
     params(
